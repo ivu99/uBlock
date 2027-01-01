@@ -1,6 +1,6 @@
 /*******************************************************************************
 
-    uBlock Origin - a browser extension to block requests.
+    uBlock Origin - a comprehensive, efficient content blocker
     Copyright (C) 2014-present Raymond Hill
 
     This program is free software: you can redistribute it and/or modify
@@ -19,17 +19,15 @@
     Home: https://github.com/gorhill/uBlock
 */
 
-'use strict';
-
 /******************************************************************************/
 
-import contextMenu from './contextmenu.js';
-import logger from './logger.js';
-import staticNetFilteringEngine from './static-net-filtering.js';
-import µb from './background.js';
-import webext from './webext.js';
-import { orphanizeString } from './text-utils.js';
-import { redirectEngine } from './redirect-engine.js';
+import * as fc from './filtering-context.js';
+import * as frameManager from './vapi-contexts.js';
+
+import {
+    hostnameFromURI,
+    isNetworkURI,
+} from './uri-utils.js';
 
 import {
     sessionFirewall,
@@ -37,11 +35,11 @@ import {
     sessionURLFiltering,
 } from './filtering-engines.js';
 
-import {
-    domainFromHostname,
-    hostnameFromURI,
-    isNetworkURI,
-} from './uri-utils.js';
+import contextMenu from './contextmenu.js';
+import logger from './logger.js';
+import { orphanizeString } from './text-utils.js';
+import { redirectEngine } from './redirect-engine.js';
+import µb from './background.js';
 
 /*******************************************************************************
 
@@ -55,7 +53,13 @@ To create a log of net requests
 /******************************************************************************/
 
 const NetFilteringResultCache = class {
+    shelfLife = 15000;
+    extensionOriginURL = vAPI.getURL('/');
+
     constructor() {
+        this.pruneTimer = vAPI.defer.create(( ) => {
+            this.prune();
+        });
         this.init();
     }
 
@@ -63,7 +67,6 @@ const NetFilteringResultCache = class {
         this.blocked = new Map();
         this.results = new Map();
         this.hash = 0;
-        this.timer = undefined;
         return this;
     }
 
@@ -111,10 +114,7 @@ const NetFilteringResultCache = class {
         this.blocked.clear();
         this.results.clear();
         this.hash = 0;
-        if ( this.timer !== undefined ) {
-            clearTimeout(this.timer);
-            this.timer = undefined;
-        }
+        this.pruneTimer.off();
     }
 
     prune() {
@@ -136,32 +136,18 @@ const NetFilteringResultCache = class {
     }
 
     pruneAsync() {
-        if ( this.timer !== undefined ) { return; }
-        this.timer = vAPI.setTimeout(
-            ( ) => {
-                this.timer = undefined;
-                this.prune();
-            },
-            this.shelfLife
-        );
+        this.pruneTimer.on(this.shelfLife);
     }
 
     lookupResult(fctxt) {
         const entry = this.results.get(
-            fctxt.getDocHostname() + ' ' +
-            fctxt.type + ' ' +
-            fctxt.url
+            `${fctxt.getDocHostname()} ${fctxt.type} ${fctxt.url}`
         );
         if ( entry === undefined ) { return; }
         // We need to use a new WAR secret if one is present since WAR secrets
         // can only be used once.
-        if (
-            entry.redirectURL !== undefined &&
-            entry.redirectURL.startsWith(this.extensionOriginURL)
-        ) {
-            const redirectURL = new URL(entry.redirectURL);
-            redirectURL.searchParams.set('secret', vAPI.warSecret());
-            entry.redirectURL = redirectURL.href;
+        if ( entry.redirectURL?.startsWith(vAPI.Net.warOrigin) ) {
+            entry.redirectURL = `${vAPI.net.reuseWarURL(entry.redirectURL)}`;
         }
         return entry;
     }
@@ -181,120 +167,6 @@ const NetFilteringResultCache = class {
         return new NetFilteringResultCache();
     }
 };
-
-NetFilteringResultCache.prototype.shelfLife = 15000;
-NetFilteringResultCache.prototype.extensionOriginURL = vAPI.getURL('/');
-
-/******************************************************************************/
-
-// Frame stores are used solely to associate a URL with a frame id.
-
-const FrameStore = class {
-    constructor(frameURL, parentId) {
-        this.init(frameURL, parentId);
-    }
-
-    init(frameURL, parentId) {
-        this.t0 = Date.now();
-        this.parentId = parentId;
-        this.exceptCname = undefined;
-        this.clickToLoad = false;
-        this.rawURL = frameURL;
-        if ( frameURL !== undefined ) {
-            this.hostname = hostnameFromURI(frameURL);
-            this.domain = domainFromHostname(this.hostname) || this.hostname;
-        }
-        // Evaluated on-demand
-        // - 0b01: specific cosmetic filtering
-        // - 0b10: generic cosmetic filtering
-        this._cosmeticFilteringBits = undefined;
-        return this;
-    }
-
-    dispose() {
-        this.rawURL = this.hostname = this.domain = '';
-        if ( FrameStore.junkyard.length < FrameStore.junkyardMax ) {
-            FrameStore.junkyard.push(this);
-        }
-        return null;
-    }
-
-    updateURL(url) {
-        if ( typeof url !== 'string' ) { return; }
-        this.rawURL = url;
-        this.hostname = hostnameFromURI(url);
-        this.domain = domainFromHostname(this.hostname) || this.hostname;
-        this._cosmeticFilteringBits = undefined;
-    }
-
-    getCosmeticFilteringBits(tabId) {
-        if ( this._cosmeticFilteringBits !== undefined ) {
-            return this._cosmeticFilteringBits;
-        }
-        this._cosmeticFilteringBits = 0b11;
-        {
-            const result = staticNetFilteringEngine.matchRequestReverse(
-                'specifichide',
-                this.rawURL
-            );
-            if ( result !== 0 && logger.enabled ) {
-                µb.filteringContext
-                    .duplicate()
-                    .fromTabId(tabId)
-                    .setURL(this.rawURL)
-                    .setDocOriginFromURL(this.rawURL)
-                    .setRealm('network')
-                    .setType('specifichide')
-                    .setFilter(staticNetFilteringEngine.toLogData())
-                    .toLogger();
-            }
-            if ( result === 2 ) {
-                this._cosmeticFilteringBits &= ~0b01;
-            }
-        }
-        {
-            const result = staticNetFilteringEngine.matchRequestReverse(
-                'generichide',
-                this.rawURL
-            );
-            if ( result !== 0 && logger.enabled ) {
-                µb.filteringContext
-                    .duplicate()
-                    .fromTabId(tabId)
-                    .setURL(this.rawURL)
-                    .setDocOriginFromURL(this.rawURL)
-                    .setRealm('network')
-                    .setType('generichide')
-                    .setFilter(staticNetFilteringEngine.toLogData())
-                    .toLogger();
-            }
-            if ( result === 2 ) {
-                this._cosmeticFilteringBits &= ~0b10;
-            }
-        }
-        return this._cosmeticFilteringBits;
-    }
-
-    shouldApplySpecificCosmeticFilters(tabId) {
-        return (this.getCosmeticFilteringBits(tabId) & 0b01) !== 0;
-    }
-
-    shouldApplyGenericCosmeticFilters(tabId) {
-        return (this.getCosmeticFilteringBits(tabId) & 0b10) !== 0;
-    }
-
-    static factory(frameURL, parentId = -1) {
-        const entry = FrameStore.junkyard.pop();
-        if ( entry === undefined ) {
-            return new FrameStore(frameURL, parentId);
-        }
-        return entry.init(frameURL, parentId);
-    }
-};
-
-// To mitigate memory churning
-FrameStore.junkyard = [];
-FrameStore.junkyardMax = 50;
 
 /******************************************************************************/
 
@@ -321,19 +193,26 @@ const HostnameDetails = class {
         this.init(hostname);
     }
     init(hostname) {
+        this.pristine = true;
         this.hostname = hostname;
         this.counts.reset();
+        return this;
     }
     dispose() {
-        this.hostname = '';
-        if ( HostnameDetails.junkyard.length < HostnameDetails.junkyardMax ) {
-            HostnameDetails.junkyard.push(this);
-        }
+        const HD = HostnameDetails;
+        if ( HD.junkyard.length >= HD.junkyardMax ) { return; }
+        HD.junkyard.push(this);
     }
+    static factory(hostname) {
+        const HD = HostnameDetails;
+        if ( HD.junkyard.length !== 0 ) {
+            return HD.junkyard.pop().init(hostname);
+        }
+        return new HD(hostname);
+    }
+    static junkyard = [];
+    static junkyardMax = 100;
 };
-
-HostnameDetails.junkyard = [];
-HostnameDetails.junkyardMax = 100;
 
 const HostnameDetailsMap = class extends Map {
     reset() {
@@ -352,24 +231,17 @@ const HostnameDetailsMap = class extends Map {
 const PageStore = class {
     constructor(tabId, details) {
         this.extraData = new Map();
-        this.journal = [];
-        this.journalTimer = undefined;
-        this.journalLastCommitted = this.journalLastUncommitted = -1;
-        this.journalLastUncommittedOrigin = undefined;
         this.netFilteringCache = NetFilteringResultCache.factory();
         this.hostnameDetailsMap = new HostnameDetailsMap();
         this.counts = new CountDetails();
+        this.largeMediaTimer = vAPI.defer.create(( ) => {
+            this.injectLargeMediaElementScriptlet();
+        });
         this.init(tabId, details);
     }
 
     static factory(tabId, details) {
-        let entry = PageStore.junkyard.pop();
-        if ( entry === undefined ) {
-            entry = new PageStore(tabId, details);
-        } else {
-            entry.init(tabId, details);
-        }
-        return entry;
+        return new PageStore(tabId, details);
     }
 
     // https://github.com/gorhill/uBlock/issues/3201
@@ -377,41 +249,42 @@ const PageStore = class {
     //   to the logger.
 
     init(tabId, details) {
-        const tabContext = µb.tabContextManager.mustLookup(tabId);
+        const topURL = frameManager.getTopURL(tabId);
+        const normalURL = frameManager.normalizeURL(topURL, tabId);
+        const topHostname = hostnameFromURI(normalURL);
         this.tabId = tabId;
 
         // If we are navigating from-to same site, remember whether large
         // media elements were temporarily allowed.
-        if (
-            typeof this.allowLargeMediaElementsUntil !== 'number' ||
-            tabContext.rootHostname !== this.tabHostname
-        ) {
-            this.allowLargeMediaElementsUntil = Date.now();
+        const now = Date.now();
+        if ( typeof this.allowLargeMediaElementsUntil !== 'number' ) {
+            this.allowLargeMediaElementsUntil = now;
+        } else if ( topHostname !== this.tabHostname ) {
+            if ( this.tabHostname.endsWith('about-scheme') === false ) {
+                this.allowLargeMediaElementsUntil = now;
+            }
         }
 
-        this.tabHostname = tabContext.rootHostname;
-        this.rawURL = tabContext.rawURL;
+        this.tabHostname = topHostname;
+        this.rawURL = topURL;
+        this.normalURL = normalURL;
         this.hostnameDetailsMap.reset();
-        this.contentLastModified = 0;
+        this.contentToken = 0;
         this.logData = undefined;
         this.counts.reset();
         this.remoteFontCount = 0;
         this.popupBlockedCount = 0;
         this.largeMediaCount = 0;
-        this.largeMediaTimer = null;
         this.allowLargeMediaElementsRegex = undefined;
         this.extraData.clear();
 
         this.frameAddCount = 0;
-        this.frames = new Map();
-        this.setFrameURL({ url: tabContext.rawURL });
+        this.clickedToLoad = new Set();
+        this.hasUnprocessedRequest = false;
 
         if ( this.titleFromDetails(details) === false ) {
-            this.title = tabContext.rawURL;
+            this.title = topURL;
         }
-
-        // Evaluated on-demand
-        this._noCosmeticFiltering = undefined;
 
         return this;
     }
@@ -420,8 +293,10 @@ const PageStore = class {
         // When force refreshing a page, the page store data needs to be reset.
 
         // If the hostname changes, we can't merely just update the context.
-        const tabContext = µb.tabContextManager.mustLookup(this.tabId);
-        if ( tabContext.rootHostname !== this.tabHostname ) {
+        const topURL = frameManager.getTopURL(this.tabId);
+        const normalURL = frameManager.normalizeURL(topURL, this.tabId);
+        const topHostname = hostnameFromURI(normalURL);
+        if ( topHostname !== this.tabHostname ) {
             context = '';
         }
 
@@ -434,46 +309,16 @@ const PageStore = class {
         if ( context === 'tabUpdated' ) {
             // As part of https://github.com/chrisaljoudi/uBlock/issues/405
             // URL changed, force a re-evaluation of filtering switch
-            this.rawURL = tabContext.rawURL;
-            this.setFrameURL({ url: this.rawURL });
+            this.rawURL = topURL;
+            this.normalURL = normalURL;
             this.titleFromDetails(details);
             return this;
         }
 
         // A new page is completely reloaded from scratch, reset all.
-        if ( this.largeMediaTimer !== null ) {
-            clearTimeout(this.largeMediaTimer);
-            this.largeMediaTimer = null;
-        }
-        this.disposeFrameStores();
+        this.largeMediaTimer.off();
         this.init(this.tabId, details);
         return this;
-    }
-
-    dispose() {
-        this.tabHostname = '';
-        this.title = '';
-        this.rawURL = '';
-        this.hostnameDetailsMap.dispose();
-        this.netFilteringCache.empty();
-        this.allowLargeMediaElementsUntil = Date.now();
-        this.allowLargeMediaElementsRegex = undefined;
-        if ( this.largeMediaTimer !== null ) {
-            clearTimeout(this.largeMediaTimer);
-            this.largeMediaTimer = null;
-        }
-        this.disposeFrameStores();
-        if ( this.journalTimer !== undefined ) {
-            clearTimeout(this.journalTimer);
-            this.journalTimer = undefined;
-        }
-        this.journal = [];
-        this.journalLastUncommittedOrigin = undefined;
-        this.journalLastCommitted = this.journalLastUncommitted = -1;
-        if ( PageStore.junkyard.length < PageStore.junkyardMax ) {
-            PageStore.junkyard.push(this);
-        }
-        return null;
     }
 
     titleFromDetails(details) {
@@ -487,137 +332,68 @@ const PageStore = class {
         return true;
     }
 
-    disposeFrameStores() {
-        for ( const frameStore of this.frames.values() ) {
-            frameStore.dispose();
-        }
-        this.frames.clear();
+    isTrusted() {
+        return this.isNotTrusted() === false;
     }
 
-    getFrameStore(frameId) {
-        return this.frames.get(frameId) || null;
+    isNotTrusted() {
+        return µb.isTrustedSite(this.normalURL) !== true;
     }
 
-    // https://github.com/uBlockOrigin/uBlock-issues/issues/1858
-    //   Mind that setFrameURL() can be called from navigation event handlers.
-    setFrameURL(details) {
-        let { frameId, url, parentFrameId } = details;
-        if ( frameId === undefined ) { frameId = 0; }
-        if ( parentFrameId === undefined ) { parentFrameId = -1; }
-        let frameStore = this.frames.get(frameId);
-        if ( frameStore !== undefined ) {
-            if ( url === frameStore.rawURL ) {
-                frameStore.parentId = parentFrameId;
-            } else {
-                frameStore.init(url, parentFrameId);
-            }
-            return frameStore;
-        }
-        frameStore = FrameStore.factory(url, parentFrameId);
-        this.frames.set(frameId, frameStore);
-        this.frameAddCount += 1;
-        if ( url.startsWith('about:') ) {
-            frameStore.updateURL(this.getEffectiveFrameURL({ frameId }));
-        }
-        if ( (this.frameAddCount & 0b111111) === 0 ) {
-            this.pruneFrames();
-        }
-        return frameStore;
-    }
-
-    getEffectiveFrameURL(sender) {
-        let { frameId } = sender;
-        for (;;) {
-            const frameStore = this.getFrameStore(frameId);
-            if ( frameStore === null ) { break; }
-            if ( frameStore.rawURL.startsWith('about:') === false ) {
-                return frameStore.rawURL;
-            }
-            frameId = frameStore.parentId;
-            if ( frameId === -1 ) { break; }
-        }
-        return sender.frameURL;
-    }
-
-    // There is no event to tell us a specific subframe has been removed from
-    // the main document. The code below will remove subframes which are no
-    // longer present in the root document. Removing obsolete subframes is
-    // not a critical task, so this is executed just once on a while, to avoid
-    // bloated dictionary of subframes.
-    // A TTL is used to avoid race conditions when new iframes are added
-    // through the webRequest API but still not yet visible through the
-    // webNavigation API.
-    async pruneFrames() {
-        let entries;
-        try {
-            entries = await webext.webNavigation.getAllFrames({
-                tabId: this.tabId
-            });
-        } catch(ex) {
-        }
-        if ( Array.isArray(entries) === false ) { return; }
-        const toKeep = new Set();
-        for ( const { frameId } of entries ) {
-            toKeep.add(frameId);
-        }
-        const obsolete = Date.now() - 60000;
-        for ( const [ frameId, { t0 } ] of this.frames ) {
-            if ( toKeep.has(frameId) || t0 >= obsolete ) { continue; }
-            this.frames.delete(frameId);
-        }
-    }
-
-    getNetFilteringSwitch() {
-        return µb.tabContextManager
-                 .mustLookup(this.tabId)
-                 .getNetFilteringSwitch();
-    }
-
-    toggleNetFilteringSwitch(url, scope, state) {
-        µb.toggleNetFilteringSwitch(url, scope, state);
+    toggleTrustedStatus(url, scope, state) {
+        const r = µb.toggleTrustedStatus(url, scope, state);
+        if ( r === 0 ) { return; }
         this.netFilteringCache.empty();
     }
 
-    shouldApplyCosmeticFilters(frameId = 0) {
-        if ( this._noCosmeticFiltering === undefined ) {
-            this._noCosmeticFiltering = this.getNetFilteringSwitch() === false;
-            if ( this._noCosmeticFiltering === false ) {
-                this._noCosmeticFiltering = sessionSwitches.evaluateZ(
-                    'no-cosmetic-filtering',
-                    this.tabHostname
-                ) === true;
-                if ( this._noCosmeticFiltering && logger.enabled ) {
-                    µb.filteringContext
-                        .duplicate()
-                        .fromTabId(this.tabId)
-                        .setURL(this.rawURL)
-                        .setRealm('cosmetic')
-                        .setType('dom')
-                        .setFilter(sessionSwitches.toLogData())
-                        .toLogger();
-                }
+    getCosmeticFiltering(frameId = 0) {
+        if ( this.isTrusted() ) {
+            return { specific: false, generic: false };
+        }
+        const hnSwitch = sessionSwitches.evaluateZ('no-cosmetic-filtering',
+            this.tabHostname
+        );
+        if ( hnSwitch ) {
+            if ( logger.enabled ) {
+                µb.filteringContext
+                    .duplicate()
+                    .fromTabId(this.tabId)
+                    .setURL(this.rawURL)
+                    .setRealm('cosmetic')
+                    .setType('dom')
+                    .setFilter(sessionSwitches.toLogData())
+                    .toLogger();
+            }
+            return { specific: false, generic: false };
+        }
+        const out = { specific: true, generic: true };
+        const frameURL = frameManager.getEffectiveURL(this.tabId, frameId);
+        if ( Boolean(frameURL) === false ) { return out; }
+        const fctxt = µb.filteringContext
+            .duplicate()
+            .fromTabId(this.tabId)
+            .setURL(frameURL)
+            .setDocOriginFromURL(frameURL)
+            .setMethod('')
+            .setRealm('network');
+        fctxt.setType('specifichide');
+        const { staticNetFilteringEngine: snfe } = µb;
+        let result = snfe.matchRequest(fctxt, 0b11);
+        if ( result !== 0 ) {
+            out.specific = result !== 2;
+            if ( logger.enabled ) {
+                fctxt.setFilter(snfe.toLogData()).toLogger();
             }
         }
-        if ( this._noCosmeticFiltering ) { return false; }
-        if ( frameId === -1 ) { return true; }
-        // Cosmetic filtering can be effectively disabled when both specific
-        // and generic cosmetic filters are disabled.
-        return this.shouldApplySpecificCosmeticFilters(frameId) ||
-               this.shouldApplyGenericCosmeticFilters(frameId);
-    }
-
-    shouldApplySpecificCosmeticFilters(frameId) {
-        if ( this.shouldApplyCosmeticFilters(-1) === false ) { return false; }
-        const frameStore = this.getFrameStore(frameId);
-        if ( frameStore === null ) { return false; }
-        return frameStore.shouldApplySpecificCosmeticFilters(this.tabId);
-    }
-
-    shouldApplyGenericCosmeticFilters(frameId) {
-        if ( this.shouldApplyCosmeticFilters(-1) === false ) { return false; }
-        const frameStore = this.getFrameStore(frameId);
-        if ( frameStore === null ) { return false; }
-        return frameStore.shouldApplyGenericCosmeticFilters(this.tabId);
+        fctxt.setType('generichide');
+        result = snfe.matchRequest(fctxt, 0b11);
+        if ( result !== 0 ) {
+            out.generic = result !== 2;
+            if ( logger.enabled ) {
+                fctxt.setFilter(snfe.toLogData()).toLogger();
+            }
+        }
+        return out;
     }
 
     // https://github.com/gorhill/uBlock/issues/2105
@@ -631,7 +407,7 @@ const PageStore = class {
         ) {
             this.hostnameDetailsMap.set(
                 this.tabHostname,
-                new HostnameDetails(this.tabHostname)
+                HostnameDetails.factory(this.tabHostname)
             );
         }
         return this.hostnameDetailsMap;
@@ -661,137 +437,63 @@ const PageStore = class {
         });
     }
 
-    // https://github.com/gorhill/uBlock/issues/2053
-    //   There is no way around using journaling to ensure we deal properly with
-    //   potentially out of order navigation events vs. network request events.
     journalAddRequest(fctxt, result) {
         const hostname = fctxt.getHostname();
         if ( hostname === '' ) { return; }
-        this.journal.push(hostname, result, fctxt.itype);
-        if ( this.journalTimer !== undefined ) { return; }
-        this.journalTimer = vAPI.setTimeout(
-            ( ) => { this.journalProcess(true); },
-            µb.hiddenSettings.requestJournalProcessPeriod
-        );
-    }
-
-    journalAddRootFrame(type, url) {
-        if ( type === 'committed' ) {
-            this.journalLastCommitted = this.journal.length;
-            if (
-                this.journalLastUncommitted !== -1 &&
-                this.journalLastUncommitted < this.journalLastCommitted &&
-                this.journalLastUncommittedOrigin === hostnameFromURI(url)
-            ) {
-                this.journalLastCommitted = this.journalLastUncommitted;
-            }
-        } else if ( type === 'uncommitted' ) {
-            const newOrigin = hostnameFromURI(url);
-            if (
-                this.journalLastUncommitted === -1 ||
-                this.journalLastUncommittedOrigin !== newOrigin
-            ) {
-                this.journalLastUncommitted = this.journal.length;
-                this.journalLastUncommittedOrigin = newOrigin;
-            }
+        const hnDetails = this.hostnameDetailsMap.get(hostname) ??
+            HostnameDetails.factory(hostname);
+        if ( hnDetails.pristine ) {
+            this.hostnameDetailsMap.set(hostname, hnDetails);
+            hnDetails.pristine = false;
         }
-        if ( this.journalTimer !== undefined ) {
-            clearTimeout(this.journalTimer);
+        const blocked = result === 1;
+        const { itype } = fctxt;
+        if ( itype === fc.SCRIPT ) {
+            hnDetails.counts.inc(blocked, 'script');
+            this.counts.inc(blocked, 'script');
+        } else if ( itype === fc.SUB_FRAME || itype === fc.OBJECT ) {
+            hnDetails.counts.inc(blocked, 'frame');
+            this.counts.inc(blocked, 'frame');
+        } else {
+            hnDetails.counts.inc(blocked);
+            this.counts.inc(blocked);
         }
-        this.journalTimer = vAPI.setTimeout(
-            ( ) => { this.journalProcess(true); },
-            µb.hiddenSettings.requestJournalProcessPeriod
-        );
-    }
-
-    journalProcess(fromTimer = false) {
-        if ( fromTimer === false ) { clearTimeout(this.journalTimer); }
-        this.journalTimer = undefined;
-
-        const journal = this.journal;
-        const pivot = Math.max(0, this.journalLastCommitted);
-        const now = Date.now();
-        const { SCRIPT, SUB_FRAME } = µb.FilteringContext;
-        let aggregateAllowed = 0;
-        let aggregateBlocked = 0;
-
-        // Everything after pivot originates from current page.
-        for ( let i = pivot; i < journal.length; i += 3 ) {
-            const hostname = journal[i+0];
-            let hnDetails = this.hostnameDetailsMap.get(hostname);
-            if ( hnDetails === undefined ) {
-                hnDetails = new HostnameDetails(hostname);
-                this.hostnameDetailsMap.set(hostname, hnDetails);
-                this.contentLastModified = now;
-            }
-            const blocked = journal[i+1] === 1;
-            const itype = journal[i+2];
-            if ( itype === SCRIPT ) {
-                hnDetails.counts.inc(blocked, 'script');
-                this.counts.inc(blocked, 'script');
-            } else if ( itype === SUB_FRAME ) {
-                hnDetails.counts.inc(blocked, 'frame');
-                this.counts.inc(blocked, 'frame');
-            } else {
-                hnDetails.counts.inc(blocked);
-                this.counts.inc(blocked);
-            }
-            if ( blocked ) {
-                aggregateBlocked += 1;
-            } else {
-                aggregateAllowed += 1;
-            }
+        this.contentToken += 1;
+        if ( blocked === false ) {
+            return µb.incrementRequestStats(0, 1);
         }
-        this.journalLastUncommitted = this.journalLastCommitted = -1;
-
-        // https://github.com/chrisaljoudi/uBlock/issues/905#issuecomment-76543649
-        //   No point updating the badge if it's not being displayed.
-        if ( aggregateBlocked !== 0 && µb.userSettings.showIconBadge ) {
-            µb.updateToolbarIcon(this.tabId, 0x02);
-        }
-
-        // Everything before pivot does not originate from current page -- we
-        // still need to bump global blocked/allowed counts.
-        for ( let i = 0; i < pivot; i += 3 ) {
-            if ( journal[i+1] === 1 ) {
-                aggregateBlocked += 1;
-            } else {
-                aggregateAllowed += 1;
-            }
-        }
-        if ( aggregateAllowed !== 0 || aggregateBlocked !== 0 ) {
-            µb.localSettings.blockedRequestCount += aggregateBlocked;
-            µb.localSettings.allowedRequestCount += aggregateAllowed;
-            µb.localSettingsLastModified = now;
-        }
-        journal.length = 0;
+        µb.incrementRequestStats(1, 0);
+        if ( µb.userSettings.showIconBadge !== true ) { return; }
+        if ( this.badgeTimer ) { return; }
+        this.badgeTimer = self.requestAnimationFrame(( ) => {
+            this.badgeTimer = undefined;
+            µb.updateToolbarIcon(fctxt.tabId, 0b0010);
+        });
     }
 
     filterRequest(fctxt) {
         fctxt.filter = undefined;
         fctxt.redirectURL = undefined;
 
-        if ( this.getNetFilteringSwitch(fctxt) === false ) {
-            return 0;
-        }
+        if ( this.isTrusted(fctxt) ) { return 0; }
 
         if (
-            fctxt.itype === fctxt.CSP_REPORT &&
+            fctxt.itype === fc.CSP_REPORT &&
             this.filterCSPReport(fctxt) === 1
         ) {
             return 1;
         }
 
         if (
-            (fctxt.itype & fctxt.FONT_ANY) !== 0 &&
+            (fctxt.itype & fc.FONT_ANY) !== 0 &&
             this.filterFont(fctxt) === 1 )
         {
             return 1;
         }
 
         if (
-            fctxt.itype === fctxt.SCRIPT &&
-            this.filterScripting(fctxt, true) === 1
+            fctxt.itype === fc.SCRIPT &&
+            this.filterScripting(fctxt, false) === 1
         ) {
             return 1;
         }
@@ -835,7 +537,7 @@ const PageStore = class {
         }
 
         // Static filtering has lowest precedence.
-        const snfe = staticNetFilteringEngine;
+        const { staticNetFilteringEngine: snfe } = µb;
         if ( result === 0 || result === 3 ) {
             result = snfe.matchRequest(fctxt);
             if ( result !== 0 ) {
@@ -858,8 +560,7 @@ const PageStore = class {
         // Click-to-load?
         // When frameId is not -1, the resource is always sub_frame.
         if ( result === 1 && fctxt.frameId !== -1 ) {
-            const frameStore = this.getFrameStore(fctxt.frameId);
-            if ( frameStore !== null && frameStore.clickToLoad ) {
+            if ( this.clickedToLoad.has(fctxt.frameId) ) {
                 result = 2;
                 if ( loggerEnabled ) {
                     fctxt.pushFilter({
@@ -877,10 +578,10 @@ const PageStore = class {
         //   Redirect blocked request?
         // https://github.com/uBlockOrigin/uBlock-issues/issues/760
         //   Redirect non-blocked request?
-        if ( (fctxt.itype & fctxt.INLINE_ANY) === 0 ) {
+        if ( (fctxt.itype & fc.INLINE_ANY) === 0 ) {
             if ( result === 1 ) {
                 this.redirectBlockedRequest(fctxt);
-            } else if ( snfe.hasQuery(fctxt) ) {
+            } else {
                 this.redirectNonBlockedRequest(fctxt);
             }
         }
@@ -894,17 +595,18 @@ const PageStore = class {
         return result;
     }
 
-    filterOnHeaders(fctxt, headers) {
+    filterOnHeaders(fctxt, ...headers) {
         fctxt.filter = undefined;
 
-        if ( this.getNetFilteringSwitch(fctxt) === false ) { return 0; }
+        if ( this.isTrusted(fctxt) ) { return 0; }
 
-        let result = staticNetFilteringEngine.matchHeaders(fctxt, headers);
+        const { staticNetFilteringEngine: snfe } = µb;
+        let result = snfe.matchHeaders(fctxt, ...headers);
         if ( result === 0 ) { return 0; }
 
         const loggerEnabled = logger.enabled;
         if ( loggerEnabled ) {
-            fctxt.filter = staticNetFilteringEngine.toLogData();
+            fctxt.filter = snfe.toLogData();
         }
 
         // Dynamic filtering allow rules
@@ -942,24 +644,44 @@ const PageStore = class {
     }
 
     redirectBlockedRequest(fctxt) {
-        const directives = staticNetFilteringEngine.redirectRequest(
-            redirectEngine,
-            fctxt
-        );
-        if ( directives === undefined ) { return; }
+        const { staticNetFilteringEngine: snfe } = µb;
+        const directives = snfe.redirectRequest(redirectEngine, fctxt) || [];
+        if ( this.urlSkippableResources.has(fctxt.itype) ) {
+            snfe.urlSkip(fctxt, true, directives);
+        }
+        if ( directives.length === 0 ) { return; }
         if ( logger.enabled !== true ) { return; }
         fctxt.pushFilters(directives.map(a => a.logData()));
         if ( fctxt.redirectURL === undefined ) { return; }
         fctxt.pushFilter({
             source: 'redirect',
-            raw: redirectEngine.resourceNameRegister
+            raw: directives[directives.length-1].value
         });
     }
 
     redirectNonBlockedRequest(fctxt) {
-        const directives = staticNetFilteringEngine.filterQuery(fctxt);
-        if ( directives === undefined ) { return; }
+        const { staticNetFilteringEngine: snfe } = µb;
+        const directives = [];
+        snfe.transformURL(fctxt, directives);
+        if ( snfe.hasQuery(fctxt) ) {
+            snfe.filterQuery(fctxt, directives);
+        }
+        if ( this.urlSkippableResources.has(fctxt.itype) ) {
+            snfe.urlSkip(fctxt, false, directives);
+        }
+        if ( directives.length === 0 ) { return; }
         if ( logger.enabled !== true ) { return; }
+        fctxt.pushFilters(directives.map(a => a.logData()));
+        if ( fctxt.redirectURL === undefined ) { return; }
+        fctxt.pushFilter({
+            source: 'redirect',
+            raw: fctxt.redirectURL
+        });
+    }
+
+    skipMainDocument(fctxt, blocked) {
+        const directives = µb.staticNetFilteringEngine.urlSkip(fctxt, blocked);
+        if ( directives === undefined ) { return; }
         fctxt.pushFilters(directives.map(a => a.logData()));
         if ( fctxt.redirectURL === undefined ) { return; }
         fctxt.pushFilter({
@@ -984,7 +706,7 @@ const PageStore = class {
     }
 
     filterFont(fctxt) {
-        if ( fctxt.itype === fctxt.FONT ) {
+        if ( fctxt.itype === fc.FONT ) {
             this.remoteFontCount += 1;
         }
         if (
@@ -1001,20 +723,11 @@ const PageStore = class {
         return 0;
     }
 
-    filterScripting(fctxt, netFiltering) {
+    filterScripting(fctxt, trustedStatus) {
         fctxt.filter = undefined;
-        if ( netFiltering === undefined ) {
-            netFiltering = this.getNetFilteringSwitch(fctxt);
-        }
-        if (
-            netFiltering === false ||
-            sessionSwitches.evaluateZ(
-                'no-scripting',
-                fctxt.getTabHostname()
-            ) === false
-        ) {
-            return 0;
-        }
+        if ( trustedStatus ?? this.isTrusted(fctxt) ) { return 0; }
+        const hn = fctxt.getTabHostname();
+        if ( sessionSwitches.evaluateZ('no-scripting', hn) === false ) { return 0; }
         if ( logger.enabled ) {
             fctxt.filter = sessionSwitches.toLogData();
         }
@@ -1022,10 +735,29 @@ const PageStore = class {
     }
 
     // The caller is responsible to check whether filtering is enabled or not.
-    filterLargeMediaElement(fctxt, size) {
+    filterLargeMediaElement(fctxt, headers) {
         fctxt.filter = undefined;
-
-        if ( this.allowLargeMediaElementsUntil === 0 ) {
+        if ( this.allowLargeMediaElementsUntil === 0 ) { return 0; }
+        if ( sessionSwitches.evaluateZ('no-large-media', fctxt.getTabHostname() ) !== true ) {
+            this.allowLargeMediaElementsUntil = 0;
+            return 0;
+        }
+        // XHR-based streaming is never blocked but we want to prevent autoplay
+        if ( fctxt.itype === fc.XMLHTTPREQUEST ) {
+            const ctype = headers.contentType;
+            if ( ctype.startsWith('audio/') || ctype.startsWith('video/') ) {
+                this.largeMediaTimer.on(500);
+            }
+            return 0;
+        }
+        if ( Date.now() < this.allowLargeMediaElementsUntil ) {
+            if ( fctxt.itype === fc.MEDIA ) {
+                const sources = this.allowLargeMediaElementsRegex instanceof RegExp
+                    ? [ this.allowLargeMediaElementsRegex.source ]
+                    : [];
+                sources.push('^' + µb.escapeRegex(fctxt.url));
+                this.allowLargeMediaElementsRegex = new RegExp(sources.join('|'));
+            }
             return 0;
         }
         // Disregard large media elements previously allowed: for example, to
@@ -1036,77 +768,40 @@ const PageStore = class {
         ) {
             return 0;
         }
-        if ( Date.now() < this.allowLargeMediaElementsUntil ) {
-            const sources = this.allowLargeMediaElementsRegex instanceof RegExp
-                ? [ this.allowLargeMediaElementsRegex.source ]
-                : [];
-            sources.push('^' + µb.escapeRegex(fctxt.url));
-            this.allowLargeMediaElementsRegex = new RegExp(sources.join('|'));
-            return 0;
+        // Regardless of whether a media is blocked, we want to prevent autoplay
+        if ( fctxt.itype === fc.MEDIA ) {
+            this.largeMediaTimer.on(500);
         }
-        if (
-            sessionSwitches.evaluateZ(
-                'no-large-media',
-                fctxt.getTabHostname()
-            ) !== true
-        ) {
-            this.allowLargeMediaElementsUntil = 0;
-            return 0;
+        const size = headers.contentLength;
+        if ( isNaN(size) ) {
+            return µb.userSettings.largeMediaSize === 0 ? 1 : 0;
         }
-        if ( (size >>> 10) < µb.userSettings.largeMediaSize ) {
-            return 0;
-        }
-
+        if ( (size >>> 10) < µb.userSettings.largeMediaSize ) { return 0; }
         this.largeMediaCount += 1;
-        if ( this.largeMediaTimer === null ) {
-            this.largeMediaTimer = vAPI.setTimeout(( ) => {
-                this.largeMediaTimer = null;
-                this.injectLargeMediaElementScriptlet();
-            }, 500);
-        }
-
+        this.largeMediaTimer.on(500);
         if ( logger.enabled ) {
             fctxt.filter = sessionSwitches.toLogData();
         }
-
         return 1;
     }
 
     clickToLoad(frameId, frameURL) {
-        let frameStore = this.getFrameStore(frameId);
-        if ( frameStore === null ) {
-            frameStore = this.setFrameURL({ frameId, url: frameURL });
-        }
-        this.netFilteringCache.forgetResult(
-            this.tabHostname,
-            'sub_frame',
-            frameURL
-        );
-        frameStore.clickToLoad = true;
+        this.netFilteringCache.forgetResult(this.tabHostname, 'sub_frame', frameURL);
+        this.clickedToLoad.add(frameId);
     }
 
     shouldExceptCname(fctxt) {
-        let exceptCname;
-        let frameStore;
-        if ( fctxt.docId !== undefined ) {
-            frameStore = this.getFrameStore(fctxt.docId);
-            if ( frameStore instanceof Object ) {
-                exceptCname = frameStore.exceptCname;
-            }
-        }
+        const docHostname = fctxt.getDocHostname();
+        const key = `${docHostname}/cname`;
+        let exceptCname = this.extraData.get(key);
         if ( exceptCname === undefined ) {
-            const result = staticNetFilteringEngine.matchRequestReverse(
-                'cname',
-                frameStore instanceof Object
-                    ? frameStore.rawURL
-                    : fctxt.getDocOrigin()
-            );
-            exceptCname = result === 2
-                ? staticNetFilteringEngine.toLogData()
-                : false;
-            if ( frameStore instanceof Object ) {
-                frameStore.exceptCname = exceptCname;
-            }
+            const clonedCtxt = new µb.FilteringContext(fctxt);
+            clonedCtxt.setType('cname');
+            clonedCtxt.setURL(fctxt.getDocOrigin());
+            const { staticNetFilteringEngine: snfe } = µb;
+            const result = snfe.matchRequest(clonedCtxt, 0b11);
+            exceptCname = result === 2 ? snfe.toLogData() : false;
+            this.extraData.set(key, exceptCname);
         }
         if ( exceptCname === false ) { return false; }
         if ( exceptCname instanceof Object ) {
@@ -1116,7 +811,7 @@ const PageStore = class {
     }
 
     getBlockedResources(request, response) {
-        const normalURL = µb.normalizeTabURL(this.tabId, request.frameURL);
+        const normalURL = frameManager.normalizeURL(request.frameURL, this.tabId);
         const resources = request.resources;
         const fctxt = µb.filteringContext;
         fctxt.fromTabId(this.tabId)
@@ -1137,22 +832,27 @@ const PageStore = class {
         response.blockedResources =
             this.netFilteringCache.lookupAllBlocked(fctxt.getDocHostname());
     }
+
+    cacheableResults = new Set([
+        fc.SUB_FRAME
+    ]);
+
+    collapsibleResources = new Set([
+        fc.IMAGE,
+        fc.MEDIA,
+        fc.OBJECT,
+        fc.SUB_FRAME,
+    ]);
+
+    urlSkippableResources = new Set([
+        fc.IMAGE,
+        fc.MAIN_FRAME,
+        fc.MEDIA,
+        fc.OBJECT,
+        fc.OTHER,
+        fc.SUB_FRAME,
+    ]);
 };
-
-PageStore.prototype.cacheableResults = new Set([
-    µb.FilteringContext.SUB_FRAME,
-]);
-
-PageStore.prototype.collapsibleResources = new Set([
-    µb.FilteringContext.IMAGE,
-    µb.FilteringContext.MEDIA,
-    µb.FilteringContext.OBJECT,
-    µb.FilteringContext.SUB_FRAME,
-]);
-
-// To mitigate memory churning
-PageStore.junkyard = [];
-PageStore.junkyardMax = 10;
 
 /******************************************************************************/
 

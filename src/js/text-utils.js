@@ -1,6 +1,6 @@
 /*******************************************************************************
 
-    uBlock Origin - a browser extension to block requests.
+    uBlock Origin - a comprehensive, efficient content blocker
     Copyright (C) 2014-present Raymond Hill
 
     This program is free software: you can redistribute it and/or modify
@@ -19,8 +19,6 @@
     Home: https://github.com/gorhill/uBlock
 */
 
-'use strict';
-
 /******************************************************************************/
 
 // https://bugs.chromium.org/p/v8/issues/detail?id=2869
@@ -29,7 +27,7 @@
 //   the title as a substring.
 
 function orphanizeString(s) {
-    return JSON.parse(JSON.stringify(s));
+    return structuredClone(s);
 }
 
 /******************************************************************************/

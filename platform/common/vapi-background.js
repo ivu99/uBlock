@@ -1,6 +1,6 @@
 /*******************************************************************************
 
-    uBlock Origin - a browser extension to block requests.
+    uBlock Origin - a comprehensive, efficient content blocker
     Copyright (C) 2014-2015 The uBlock Origin authors
     Copyright (C) 2014-present Raymond Hill
 
@@ -22,35 +22,37 @@
 
 // For background page
 
-'use strict';
+/* global browser */
 
 /******************************************************************************/
 
-import webext from './webext.js';
+import './vapi-toolbar.js';
 import { ubolog } from './console.js';
+import webext from './webext.js';
 
 /******************************************************************************/
 
+const EXTENSION_ORIGIN = vAPI.getURL('').replace(/\/$/, '');
 const manifest = browser.runtime.getManifest();
 
-vAPI.cantWebsocket =
-    browser.webRequest.ResourceType instanceof Object === false  ||
-    browser.webRequest.ResourceType.WEBSOCKET !== 'websocket';
+if ( EXTENSION_ORIGIN.startsWith('moz-extension:') ) {
+    vAPI.isGecko = true;
+} else if ( EXTENSION_ORIGIN.startsWith('chrome-extension:') ) {
+    vAPI.isBlink = true;
+}
 
 vAPI.canWASM = vAPI.webextFlavor.soup.has('chromium') === false;
 if ( vAPI.canWASM === false ) {
     const csp = manifest.content_security_policy;
-    vAPI.canWASM = csp !== undefined && csp.indexOf("'unsafe-eval'") !== -1;
+    vAPI.canWASM = csp !== undefined && csp.indexOf("'wasm-unsafe-eval'") !== -1;
 }
-
-vAPI.supportsUserStylesheets = vAPI.webextFlavor.soup.has('user_stylesheet');
 
 /******************************************************************************/
 
 vAPI.app = {
     name: manifest.name.replace(/ dev\w+ build/, ''),
     version: (( ) => {
-        let version = manifest.version;
+        let version = manifest.version_name || manifest.version;
         const match = /(\d+\.\d+\.\d+)(?:\.(\d+))?/.exec(version);
         if ( match && match[2] ) {
             const v = parseInt(match[2], 10);
@@ -86,9 +88,85 @@ vAPI.app = {
 };
 
 /******************************************************************************/
-/******************************************************************************/
 
-vAPI.storage = webext.storage.local;
+// Generate segments of random six alphanumeric characters, thus one segment
+// is a value out of 36^6 = over 2x10^9 values.
+
+vAPI.generateSecret = (size = 1) => {
+    let secret = '';
+    while ( size-- ) {
+        secret += (Math.floor(Math.random() * 2176782336) + 2176782336).toString(36).slice(1);
+    }
+    return secret;
+};
+
+/*******************************************************************************
+ * 
+ * https://developer.mozilla.org/docs/Mozilla/Add-ons/WebExtensions/API/storage/session
+ * 
+ * Session (in-memory) storage is promise-based in all browsers, no need for
+ * a webext polyfill. However, not all browsers supports it in MV2.
+ * 
+ * */
+
+vAPI.sessionStorage = browser.storage.session || {
+    get() {
+        return Promise.resolve();
+    },
+    set() {
+        return Promise.resolve();
+    },
+    remove() {
+        return Promise.resolve();
+    },
+    clear() {
+        return Promise.resolve();
+    },
+    unavailable: true,
+};
+
+/*******************************************************************************
+ * 
+ * Data written to and read from storage.local will be mirrored to in-memory
+ * storage.session.
+ * 
+ * Data read from storage.local will be first fetched from storage.session,
+ * then if not available, read from storage.local.
+ * 
+ * */
+
+vAPI.storage = {
+    get(key, ...args) {
+        return webext.storage.local.get(key, ...args).catch(reason => {
+            console.log(reason);
+        });
+    },
+    set(...args) {
+        return webext.storage.local.set(...args).catch(reason => {
+            console.log(reason);
+        });
+    },
+    remove(...args) {
+        return webext.storage.local.remove(...args).catch(reason => {
+            console.log(reason);
+        });
+    },
+    clear(...args) {
+        return webext.storage.local.clear(...args).catch(reason => {
+            console.log(reason);
+        });
+    },
+    QUOTA_BYTES: browser.storage.local.QUOTA_BYTES,
+};
+
+// Not all platforms support getBytesInUse
+if ( webext.storage.local.getBytesInUse instanceof Function ) {
+    vAPI.storage.getBytesInUse = function(...args) {
+        return webext.storage.local.getBytesInUse(...args).catch(reason => {
+            console.log(reason);
+        });
+    };
+}
 
 /******************************************************************************/
 /******************************************************************************/
@@ -113,9 +191,9 @@ vAPI.browserSettings = (( ) => {
 
         set: function(details) {
             for ( const setting in details ) {
-                if ( details.hasOwnProperty(setting) === false ) { continue; }
+                if ( Object.hasOwn(details, setting) === false ) { continue; }
                 switch ( setting ) {
-                case 'prefetching':
+                case 'prefetching': {
                     const enabled = !!details[setting];
                     if ( enabled ) {
                         bp.network.networkPredictionEnabled.clear({
@@ -131,9 +209,9 @@ vAPI.browserSettings = (( ) => {
                         vAPI.prefetching(enabled);
                     }
                     break;
-
-                case 'hyperlinkAuditing':
-                    if ( !!details[setting] ) {
+                }
+                case 'hyperlinkAuditing': {
+                    if ( details[setting] ) {
                         bp.websites.hyperlinkAuditingEnabled.clear({
                             scope: 'regular',
                         });
@@ -144,7 +222,7 @@ vAPI.browserSettings = (( ) => {
                         });
                     }
                     break;
-
+                }
                 case 'webrtcIPAddress': {
                     // https://github.com/uBlockOrigin/uBlock-issues/issues/1928
                     // https://www.reddit.com/r/uBlockOrigin/comments/sl7p74/
@@ -186,55 +264,23 @@ vAPI.browserSettings = (( ) => {
 /******************************************************************************/
 /******************************************************************************/
 
-vAPI.isBehindTheSceneTabId = function(tabId) {
-    return tabId < 0;
-};
-
 vAPI.unsetTabId = 0;
 vAPI.noTabId = -1;      // definitely not any existing tab
 
 // To ensure we always use a good tab id
-const toTabId = function(tabId) {
-    return typeof tabId === 'number' && isNaN(tabId) === false
-        ? tabId
-        : 0;
-};
+const toTabId = tabId =>
+    typeof tabId === 'number' && isNaN(tabId) === false ? tabId : 0;
 
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/webNavigation
 // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/tabs
 
 vAPI.Tabs = class {
-    constructor() {
-        browser.webNavigation.onCreatedNavigationTarget.addListener(details => {
-            this.onCreatedNavigationTargetHandler(details);
-        });
-        browser.webNavigation.onCommitted.addListener(details => {
-            this.onCommittedHandler(details);
-        });
-        browser.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-            this.onUpdatedHandler(tabId, changeInfo, tab);
-        });
-        browser.tabs.onActivated.addListener(details => {
-            this.onActivated(details);
-        });
-        // https://github.com/uBlockOrigin/uBlock-issues/issues/151
-        // https://github.com/uBlockOrigin/uBlock-issues/issues/680#issuecomment-515215220
-        if ( browser.windows instanceof Object ) {
-            browser.windows.onFocusChanged.addListener(windowId => {
-                this.onFocusChangedHandler(windowId);
-            });
-        }
-        browser.tabs.onRemoved.addListener((tabId, details) => {
-            this.onRemovedHandler(tabId, details);
-        });
-     }
-
-    async executeScript() {
+    async executeScript(...args) {
         let result;
         try {
-            result = await webext.tabs.executeScript(...arguments);
+            result = await webext.tabs.executeScript(...args);
         }
-        catch(reason) {
+        catch {
         }
         return Array.isArray(result) ? result : [];
     }
@@ -248,7 +294,7 @@ vAPI.Tabs = class {
         try {
             tab = await webext.tabs.get(tabId);
         }
-        catch(reason) {
+        catch {
         }
         return tab instanceof Object ? tab : null;
     }
@@ -259,14 +305,9 @@ vAPI.Tabs = class {
     }
 
     async insertCSS(tabId, details) {
-        if ( vAPI.supportsUserStylesheets ) {
-            details.cssOrigin = 'user';
-        }
-        try {
-            await webext.tabs.insertCSS(...arguments);
-        }
-        catch(reason) {
-        }
+        details.cssOrigin = 'user';
+        try { await webext.tabs.insertCSS(...arguments); }
+        catch { }
     }
 
     async query(queryInfo) {
@@ -274,20 +315,15 @@ vAPI.Tabs = class {
         try {
             tabs = await webext.tabs.query(queryInfo);
         }
-        catch(reason) {
+        catch {
         }
         return Array.isArray(tabs) ? tabs : [];
     }
 
     async removeCSS(tabId, details) {
-        if ( vAPI.supportsUserStylesheets ) {
-            details.cssOrigin = 'user';
-        }
-        try {
-            await webext.tabs.removeCSS(...arguments);
-        }
-        catch(reason) {
-        }
+        details.cssOrigin = 'user';
+        try { await webext.tabs.removeCSS(...arguments); }
+        catch { }
     }
 
     // Properties of the details object:
@@ -346,22 +382,26 @@ vAPI.Tabs = class {
         // For some reasons, some platforms do not honor the left,top
         // position when specified. I found that further calling
         // windows.update again with the same position _may_ help.
+        //
+        // https://github.com/uBlockOrigin/uBlock-issues/issues/2249
+        //   Mind that the creation of the popup window might fail.
         if ( details.popup !== undefined && vAPI.windows instanceof Object ) {
-            const createDetails = {
+            const basicDetails = {
                 url: details.url,
                 type: details.popup,
             };
-            if ( details.box instanceof Object ) {
-                Object.assign(createDetails, details.box);
+            const shouldRestorePosition = details.box instanceof Object;
+            const extraDetails = shouldRestorePosition
+                ? Object.assign({}, basicDetails, details.box)
+                : basicDetails;
+            const win = await vAPI.windows.create(extraDetails);
+            if ( win === null ) {
+                if ( shouldRestorePosition === false ) { return; }
+                return vAPI.windows.create(basicDetails);
             }
-            const win = await vAPI.windows.create(createDetails);
-            if ( win === null ) { return; }
-            if ( details.box instanceof Object === false ) { return; }
-            if (
-                win.left === details.box.left &&
-                win.top === details.box.top
-            ) {
-                return;
+            if ( shouldRestorePosition === false ) { return; }
+            if ( win.left === details.box.left ) {
+                if ( win.top === details.box.top ) { return; }
             }
             vAPI.windows.update(win.id, {
                 left: details.box.left,
@@ -440,7 +480,7 @@ vAPI.Tabs = class {
         try {
             tab = await webext.tabs.update(...arguments);
         }
-        catch (reason) {
+        catch {
         }
         return tab instanceof Object ? tab : null;
     }
@@ -457,7 +497,7 @@ vAPI.Tabs = class {
             targetURL = vAPI.getURL(targetURL);
         }
 
-        vAPI.tabs.update(tabId, { url: targetURL });
+        return vAPI.tabs.update(tabId, { url: targetURL });
     }
 
     async remove(tabId) {
@@ -466,7 +506,7 @@ vAPI.Tabs = class {
         try {
             await webext.tabs.remove(tabId);
         }
-        catch (reason) {
+        catch {
         }
     }
 
@@ -479,7 +519,7 @@ vAPI.Tabs = class {
                 { bypassCache: bypassCache === true }
             );
         }
-        catch (reason) {
+        catch {
         }
     }
 
@@ -506,66 +546,6 @@ vAPI.Tabs = class {
         if ( s.search(/\s/) === -1 ) { return url; }
         return s.replace(/\s+/, '') + url.slice(pos);
     }
-
-    onCreatedNavigationTargetHandler(details) {
-        if ( typeof details.url !== 'string' ) {
-            details.url = '';
-        }
-        if ( /^https?:\/\//.test(details.url) === false ) {
-            details.frameId = 0;
-            details.url = this.sanitizeURL(details.url);
-            this.onNavigation(details);
-        }
-        this.onCreated(details);
-    }
-
-    onCommittedHandler(details) {
-        details.url = this.sanitizeURL(details.url);
-        this.onNavigation(details);
-    }
-
-    onUpdatedHandler(tabId, changeInfo, tab) {
-        // Ignore uninteresting update events
-        const { status = '', title = '', url = '' } = changeInfo;
-        if ( status === '' && title === '' && url === '' ) { return; }
-        // https://github.com/gorhill/uBlock/issues/3073
-        //   Fall back to `tab.url` when `changeInfo.url` is not set.
-        if ( url === '' ) {
-            changeInfo.url = tab && tab.url;
-        }
-        if ( changeInfo.url ) {
-            changeInfo.url = this.sanitizeURL(changeInfo.url);
-        }
-        this.onUpdated(tabId, changeInfo, tab);
-    }
-
-    onRemovedHandler(tabId, details) {
-        this.onClosed(tabId, details);
-    }
-
-    onFocusChangedHandler(windowId) {
-        if ( windowId === browser.windows.WINDOW_ID_NONE ) { return; }
-        vAPI.tabs.query({ active: true, windowId }).then(tabs => {
-            if ( tabs.length === 0 ) { return; }
-            const tab = tabs[0];
-            this.onActivated({ tabId: tab.id, windowId: tab.windowId });
-        });
-    }
-
-    onActivated(/* details */) {
-    }
-
-    onClosed(/* tabId, details */) {
-    }
-
-    onCreated(/* details */) {
-    }
-
-    onNavigation(/* details */) {
-    }
-
-    onUpdated(/* tabId, changeInfo, tab */) {
-    }
 };
 
 /******************************************************************************/
@@ -578,7 +558,7 @@ if ( webext.windows instanceof Object ) {
             try {
                 win = await webext.windows.get(...arguments);
             }
-            catch (reason) {
+            catch {
             }
             return win instanceof Object ? win : null;
         },
@@ -587,7 +567,7 @@ if ( webext.windows instanceof Object ) {
             try {
                 win = await webext.windows.create(...arguments);
             }
-            catch (reason) {
+            catch {
             }
             return win instanceof Object ? win : null;
         },
@@ -596,7 +576,7 @@ if ( webext.windows instanceof Object ) {
             try {
                 win = await webext.windows.update(...arguments);
             }
-            catch (reason) {
+            catch {
             }
             return win instanceof Object ? win : null;
         },
@@ -606,225 +586,6 @@ if ( webext.windows instanceof Object ) {
 /******************************************************************************/
 /******************************************************************************/
 
-if ( webext.browserAction instanceof Object ) {
-    vAPI.browserAction = {
-        setTitle: async function() {
-            try {
-                await webext.browserAction.setTitle(...arguments);
-            }
-            catch (reason) {
-            }
-        },
-    };
-    // Not supported on Firefox for Android
-    if ( webext.browserAction.setIcon ) {
-        vAPI.browserAction.setBadgeTextColor = async function() {
-            try {
-                await webext.browserAction.setBadgeTextColor(...arguments);
-            }
-            catch (reason) {
-            }
-        };
-        vAPI.browserAction.setBadgeBackgroundColor = async function() {
-            try {
-                await webext.browserAction.setBadgeBackgroundColor(...arguments);
-            }
-            catch (reason) {
-            }
-        };
-        vAPI.browserAction.setBadgeText = async function() {
-            try {
-                await webext.browserAction.setBadgeText(...arguments);
-            }
-            catch (reason) {
-            }
-        };
-        vAPI.browserAction.setIcon = async function() {
-            try {
-                await webext.browserAction.setIcon(...arguments);
-            }
-            catch (reason) {
-            }
-        };
-    }
-}
-
-/******************************************************************************/
-/******************************************************************************/
-
-// Must read: https://code.google.com/p/chromium/issues/detail?id=410868#c8
-
-// https://github.com/chrisaljoudi/uBlock/issues/19
-// https://github.com/chrisaljoudi/uBlock/issues/207
-// Since we may be called asynchronously, the tab id may not exist
-// anymore, so this ensures it does still exist.
-
-// https://developer.mozilla.org/en-US/Add-ons/WebExtensions/API/browserAction#Browser_compatibility
-//   Firefox for Android does no support browser.browserAction.setIcon().
-//   Performance: use ImageData for platforms supporting it.
-
-// https://github.com/uBlockOrigin/uBlock-issues/issues/32
-//   Ensure ImageData for toolbar icon is valid before use.
-
-vAPI.setIcon = (( ) => {
-    const browserAction = vAPI.browserAction;
-    const  titleTemplate =
-        browser.runtime.getManifest().browser_action.default_title +
-        ' ({badge})';
-    const icons = [
-        { path: { '16': 'img/icon_16-off.png', '32': 'img/icon_32-off.png' } },
-        { path: { '16':     'img/icon_16.png', '32':     'img/icon_32.png' } },
-    ];
-
-    (( ) => {
-        if ( browserAction.setIcon === undefined ) { return; }
-
-        // The global badge text and background color.
-        if ( browserAction.setBadgeBackgroundColor !== undefined ) {
-            browserAction.setBadgeBackgroundColor({ color: '#666666' });
-        }
-        if ( browserAction.setBadgeTextColor !== undefined ) {
-            browserAction.setBadgeTextColor({ color: '#FFFFFF' });
-        }
-
-        // As of 2018-05, benchmarks show that only Chromium benefits for sure
-        // from using ImageData.
-        //
-        // Chromium creates a new ImageData instance every call to setIcon
-        // with paths:
-        // https://cs.chromium.org/chromium/src/extensions/renderer/resources/set_icon.js?l=56&rcl=99be185c25738437ecfa0dafba72a26114196631
-        //
-        // Firefox uses an internal cache for each setIcon's paths:
-        // https://searchfox.org/mozilla-central/rev/5ff2d7683078c96e4b11b8a13674daded935aa44/browser/components/extensions/parent/ext-browserAction.js#631
-        if ( vAPI.webextFlavor.soup.has('chromium') === false ) { return; }
-
-        const imgs = [];
-        for ( let i = 0; i < icons.length; i++ ) {
-            const path = icons[i].path;
-            for ( const key in path ) {
-                if ( path.hasOwnProperty(key) === false ) { continue; }
-                imgs.push({ i: i, p: key });
-            }
-        }
-
-        // https://github.com/uBlockOrigin/uBlock-issues/issues/296
-        const safeGetImageData = function(ctx, w, h) {
-            let data;
-            try {
-                data = ctx.getImageData(0, 0, w, h);
-            } catch(ex) {
-            }
-            return data;
-        };
-
-        const onLoaded = function() {
-            for ( const img of imgs ) {
-                if ( img.r.complete === false ) { return; }
-            }
-            const ctx = document.createElement('canvas').getContext('2d');
-            const iconData = [ null, null ];
-            for ( const img of imgs ) {
-                const w = img.r.naturalWidth, h = img.r.naturalHeight;
-                ctx.width = w; ctx.height = h;
-                ctx.clearRect(0, 0, w, h);
-                ctx.drawImage(img.r, 0, 0);
-                if ( iconData[img.i] === null ) { iconData[img.i] = {}; }
-                const imgData = safeGetImageData(ctx, w, h);
-                if (
-                    imgData instanceof Object === false ||
-                    imgData.data instanceof Uint8ClampedArray === false ||
-                    imgData.data[0] !== 0 ||
-                    imgData.data[1] !== 0 ||
-                    imgData.data[2] !== 0 ||
-                    imgData.data[3] !== 0
-                ) {
-                    return;
-                }
-                iconData[img.i][img.p] = imgData;
-            }
-            for ( let i = 0; i < iconData.length; i++ ) {
-                if ( iconData[i] ) {
-                    icons[i] = { imageData: iconData[i] };
-                }
-            }
-        };
-        for ( const img of imgs ) {
-            img.r = new Image();
-            img.r.addEventListener('load', onLoaded, { once: true });
-            img.r.src = icons[img.i].path[img.p];
-        }
-    })();
-
-    // parts: bit 0 = icon
-    //        bit 1 = badge text
-    //        bit 2 = badge color
-    //        bit 3 = hide badge
-
-    return async function(tabId, details) {
-        tabId = toTabId(tabId);
-        if ( tabId === 0 ) { return; }
-
-        const tab = await vAPI.tabs.get(tabId);
-        if ( tab === null ) { return; }
-
-        const { parts, state, badge, color } = details;
-
-        if ( browserAction.setIcon !== undefined ) {
-            if ( parts === undefined || (parts & 0b0001) !== 0 ) {
-                browserAction.setIcon(
-                    Object.assign({ tabId: tab.id }, icons[state])
-                );
-            }
-            if ( (parts & 0b0010) !== 0 ) {
-                browserAction.setBadgeText({
-                    tabId: tab.id,
-                    text: (parts & 0b1000) === 0 ? badge : ''
-                });
-            }
-            if ( (parts & 0b0100) !== 0 ) {
-                browserAction.setBadgeBackgroundColor({ tabId: tab.id, color });
-            }
-        }
-
-        // Insert the badge text in the title if:
-        // - the platform does not support browserAction.setIcon(); OR
-        // - the rendering of the badge is disabled
-        if (
-            browserAction.setTitle !== undefined && (
-                browserAction.setIcon === undefined || (parts & 0b1000) !== 0
-            )
-        ) {
-            browserAction.setTitle({
-                tabId: tab.id,
-                title: titleTemplate.replace(
-                    '{badge}',
-                    state === 1 ? (badge !== '' ? badge : '0') : 'off'
-                )
-            });
-        }
-
-        if ( vAPI.contextMenu instanceof Object ) {
-            vAPI.contextMenu.onMustUpdate(tabId);
-        }
-    };
-})();
-
-browser.browserAction.onClicked.addListener(function(tab) {
-    vAPI.tabs.open({
-        select: true,
-        url: 'popup.html?tabId=' + tab.id + '&responsive=1'
-    });
-});
-
-/******************************************************************************/
-/******************************************************************************/
-
-// https://github.com/uBlockOrigin/uBlock-issues/issues/710
-//   uBO uses only ports to communicate with its auxiliary pages and
-//   content scripts. Whether a message can trigger a privileged operation is
-//   decided based on whether the port from which a message is received is
-//   privileged, which is a status evaluated once, at port connection time.
-//
 // https://github.com/uBlockOrigin/uBlock-issues/issues/1992
 //   If present, use MessageSender.origin to determine whether the port is
 //   from a privileged page, otherwise use MessageSender.url.
@@ -832,156 +593,52 @@ browser.browserAction.onClicked.addListener(function(tab) {
 //   compromised renderer.
 
 vAPI.messaging = {
-    ports: new Map(),
     listeners: new Map(),
     defaultHandler: null,
-    PRIVILEGED_ORIGIN: vAPI.getURL('').slice(0, -1),
-    NOOPFUNC: function(){},
     UNHANDLED: 'vAPI.messaging.notHandled',
 
-    listen: function(details) {
+    listen(details) {
         this.listeners.set(details.name, {
             fn: details.listener,
             privileged: details.privileged === true
         });
     },
 
-    onPortDisconnect: function(port) {
-        this.ports.delete(port.name);
-    },
-
-    // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/API/runtime/Port
-    //   port.sender is always present for onConnect() listeners.
-    onPortConnect: function(port) {
-        port.onDisconnect.addListener(port =>
-            this.onPortDisconnect(port)
-        );
-        port.onMessage.addListener((request, port) =>
-            this.onPortMessage(request, port)
-        );
-        const portDetails = { port };
-        const sender = port.sender;
-        const { origin, tab, url } = sender;
-        portDetails.frameId = sender.frameId;
-        portDetails.frameURL = url;
-        portDetails.privileged = origin !== undefined
-            ? origin === this.PRIVILEGED_ORIGIN
-            : url.startsWith(this.PRIVILEGED_ORIGIN);
-        if ( tab ) {
-            portDetails.tabId = tab.id;
-            portDetails.tabURL = tab.url;
-        }
-        this.ports.set(port.name, portDetails);
-        // https://bugzilla.mozilla.org/show_bug.cgi?id=1652925#c24
-        port.sender = undefined;
-    },
-
-    setup: function(defaultHandler) {
+    setup(defaultHandler) {
         if ( this.defaultHandler !== null ) { return; }
-
         if ( typeof defaultHandler !== 'function' ) {
             defaultHandler = function() {
                 return this.UNHANDLED;
             };
         }
         this.defaultHandler = defaultHandler;
-
-        browser.runtime.onConnect.addListener(
-            port => this.onPortConnect(port)
-        );
-
-        // https://bugzilla.mozilla.org/show_bug.cgi?id=1392067
-        //   Workaround: manually remove ports matching removed tab.
-        if (
-            vAPI.webextFlavor.soup.has('firefox') &&
-            vAPI.webextFlavor.major < 61
-        ) {
-            browser.tabs.onRemoved.addListener(tabId => {
-                for ( const { port, tabId: portTabId } of this.ports.values() ) {
-                    if ( portTabId !== tabId ) { continue; }
-                    this.onPortDisconnect(port);
-                }
-            });
-        }
     },
 
-    broadcast: function(message) {
-        const messageWrapper = { broadcast: true, msg: message };
-        for ( const { port } of this.ports.values() ) {
-            try {
-                port.postMessage(messageWrapper);
-            } catch(ex) {
-                this.onPortDisconnect(port);
-            }
+    isPrivilegedContext(sender) {
+        const { origin } = sender;
+        if ( origin ) {
+            return origin === EXTENSION_ORIGIN;
         }
+        return sender.url.startsWith(EXTENSION_ORIGIN);
     },
 
-    onFrameworkMessage: function(request, port, callback) {
-        const portDetails = this.ports.get(port.name) || {};
-        const tabId = portDetails.tabId;
+    async onFrameworkMessage(request, sender) {
+        const tabId = sender.tabId;
         const msg = request.msg;
         switch ( msg.what ) {
-        case 'connectionAccepted':
-        case 'connectionRefused': {
-            const toPort = this.ports.get(msg.fromToken);
-            if ( toPort !== undefined ) {
-                msg.tabId = tabId;
-                toPort.port.postMessage(request);
-            } else {
-                msg.what = 'connectionBroken';
-                port.postMessage(request);
-            }
-            break;
-        }
-        case 'connectionRequested':
-            msg.tabId = tabId;
-            for ( const { port: toPort } of this.ports.values() ) {
-                if ( toPort === port ) { continue; }
-                try {
-                    toPort.postMessage(request);
-                } catch (ex) {
-                    this.onPortDisconnect(toPort);
-                }
-            }
-            break;
-        case 'connectionBroken':
-        case 'connectionCheck':
-        case 'connectionMessage': {
-            const toPort = this.ports.get(
-                port.name === msg.fromToken ? msg.toToken : msg.fromToken
-            );
-            if ( toPort !== undefined ) {
-                msg.tabId = tabId;
-                toPort.port.postMessage(request);
-            } else {
-                msg.what = 'connectionBroken';
-                port.postMessage(request);
-            }
-            break;
-        }
-        case 'extendClient':
-            vAPI.tabs.executeScript(tabId, {
-                file: '/js/vapi-client-extra.js',
-                frameId: portDetails.frameId,
-            }).then(( ) => {
-                callback();
-            });
-            break;
         case 'localStorage': {
-            if ( portDetails.privileged !== true ) { break; }
-            const args = msg.args || [];
-            vAPI.localStorage[msg.fn](...args).then(result => {
-                callback(result);
-            });
-            break;
+            const fromPrivilegedContext = this.isPrivilegedContext(sender);
+            if ( fromPrivilegedContext !== true ) { break; }
+            const args = msg.args ?? [];
+            return vAPI.localStorage[msg.fn](...args);
         }
-        case 'userCSS':
+        case 'userCSS': {
             if ( tabId === undefined ) { break; }
             const promises = [];
             if ( msg.add ) {
                 const details = {
                     code: undefined,
-                    frameId: portDetails.frameId,
+                    frameId: sender.frameId,
                     matchAboutBlank: true,
                     runAt: 'document_start',
                 };
@@ -993,7 +650,7 @@ vAPI.messaging = {
             if ( msg.remove ) {
                 const details = {
                     code: undefined,
-                    frameId: portDetails.frameId,
+                    frameId: sender.frameId,
                     matchAboutBlank: true,
                 };
                 for ( const cssText of msg.remove ) {
@@ -1001,259 +658,52 @@ vAPI.messaging = {
                     promises.push(vAPI.tabs.removeCSS(tabId, details));
                 }
             }
-            Promise.all(promises).then(( ) => {
-                callback();
-            });
+            await Promise.all(promises);
+            break;
+        }
+        default:
             break;
         }
     },
 
-    // Use a wrapper to avoid closure and to allow reuse.
-    CallbackWrapper: class {
-        constructor(messaging, port, msgId) {
-            this.messaging = messaging;
-            this.callback = this.proxy.bind(this); // bind once
-            this.init(port, msgId);
+    async onDispatch(request, sender) {
+        const { tab } = sender;
+        if ( tab?.id ) {
+            sender.tabId = tab.id;
         }
-        init(port, msgId) {
-            this.port = port;
-            this.msgId = msgId;
-            return this;
-        }
-        proxy(response) {
-            // https://github.com/chrisaljoudi/uBlock/issues/383
-            try {
-                this.port.postMessage({
-                    msgId: this.msgId,
-                    msg: response !== undefined ? response : null,
-                });
-            } catch (ex) {
-                this.messaging.onPortDisconnect(this.port);
-            }
-            // Store for reuse
-            this.port = null;
-            this.messaging.callbackWrapperJunkyard.push(this);
-        }
-    },
-
-    callbackWrapperJunkyard: [],
-
-    callbackWrapperFactory: function(port, msgId) {
-        return this.callbackWrapperJunkyard.length !== 0
-            ? this.callbackWrapperJunkyard.pop().init(port, msgId)
-            : new this.CallbackWrapper(this, port, msgId);
-    },
-
-    onPortMessage: function(request, port) {
-        // prepare response
-        let callback = this.NOOPFUNC;
-        if ( request.msgId !== undefined ) {
-            callback = this.callbackWrapperFactory(port, request.msgId).callback;
-        }
-
-        // Content process to main process: framework handler.
         if ( request.channel === 'vapi' ) {
-            this.onFrameworkMessage(request, port, callback);
-            return;
+            return this.onFrameworkMessage(request, sender);
         }
-
-        // Auxiliary process to main process: specific handler
-        const portDetails = this.ports.get(port.name);
-        if ( portDetails === undefined ) { return; }
-
+        const fromPrivilegedContext = this.isPrivilegedContext(sender);
         const listenerDetails = this.listeners.get(request.channel);
-        let r = this.UNHANDLED;
-        if (
-            (listenerDetails !== undefined) &&
-            (listenerDetails.privileged === false || portDetails.privileged)
-            
-        ) {
-            r = listenerDetails.fn(request.msg, portDetails, callback);
+        if ( listenerDetails ) {
+            if ( listenerDetails.privileged ) {
+                if ( fromPrivilegedContext !== true ) { return; }
+            }
+            const r = await listenerDetails.fn(request.msg, sender);
+            if ( r !== this.UNHANDLED ) { return r; }
         }
-        if ( r !== this.UNHANDLED ) { return; }
-
-        // Auxiliary process to main process: default handler
-        if ( portDetails.privileged ) {
-            r = this.defaultHandler(request.msg, portDetails, callback);
-            if ( r !== this.UNHANDLED ) { return; }
-        }
-
-        // Auxiliary process to main process: no handler
-        ubolog(
-            `vAPI.messaging.onPortMessage > unhandled request: ${JSON.stringify(request.msg)}`,
-            request
-        );
-
-        // Need to callback anyways in case caller expected an answer, or
-        // else there is a memory leak on caller's side
-        callback();
+        if ( fromPrivilegedContext !== true ) { return; }
+        const r = await this.defaultHandler(request.msg, sender);
+        if ( r !== this.UNHANDLED ) { return r; }
+        ubolog(`vAPI.messaging.onDispatch: unhandled request ${JSON.stringify(request.msg)}`);
     },
+
+    onMessage(request, sender, callback) {
+        this.onDispatch(request, sender).then(response => {
+            callback(response);
+        }).catch(( ) => {
+            callback();
+        });
+        return true;
+    },
+
+    start() {
+        browser.runtime.onMessage.addListener(this.onMessage.bind(this));
+    }
 };
 
-/******************************************************************************/
-/******************************************************************************/
-
-// https://github.com/gorhill/uBlock/issues/3474
-// https://github.com/gorhill/uBlock/issues/2823
-//   Foil ability of web pages to identify uBO through
-//   its web accessible resources.
-// https://github.com/gorhill/uBlock/issues/3497
-//   Prevent web pages from interfering with uBO's element picker
-// https://github.com/uBlockOrigin/uBlock-issues/issues/550
-//   Support using a new secret for every network request.
-
-vAPI.warSecret = (( ) => {
-    const generateSecret = ( ) => {
-        return Math.floor(Math.random() * 982451653 + 982451653).toString(36);
-    };
-
-    const root = vAPI.getURL('/');
-    const secrets = [];
-    let lastSecretTime = 0;
-
-    const guard = function(details) {
-        const url = details.url;
-        const pos = secrets.findIndex(secret =>
-            url.lastIndexOf(`?secret=${secret}`) !== -1
-        );
-        if ( pos === -1 ) {
-            return { cancel: true };
-        }
-        secrets.splice(pos, 1);
-    };
-
-    browser.webRequest.onBeforeRequest.addListener(
-        guard,
-        {
-            urls: [ root + 'web_accessible_resources/*' ]
-        },
-        [ 'blocking' ]
-    );
-
-    return ( ) => {
-        if ( secrets.length !== 0 ) {
-            if ( (Date.now() - lastSecretTime) > 5000 ) {
-                secrets.splice(0);
-            } else if ( secrets.length > 256 ) {
-                secrets.splice(0, secrets.length - 192);
-            }
-        }
-        lastSecretTime = Date.now();
-        const secret = generateSecret();
-        secrets.push(secret);
-        return secret;
-    };
-})();
-
-/******************************************************************************/
-
-vAPI.Net = class {
-    constructor() {
-        this.validTypes = new Set();
-        {
-            const wrrt = browser.webRequest.ResourceType;
-            for ( const typeKey in wrrt ) {
-                if ( wrrt.hasOwnProperty(typeKey) ) {
-                    this.validTypes.add(wrrt[typeKey]);
-                }
-            }
-        }
-        this.suspendableListener = undefined;
-        this.listenerMap = new WeakMap();
-        this.suspendDepth = 0;
-
-        browser.webRequest.onBeforeRequest.addListener(
-            details => {
-                this.normalizeDetails(details);
-                if ( this.suspendDepth !== 0 && details.tabId >= 0 ) {
-                    return this.suspendOneRequest(details);
-                }
-                return this.onBeforeSuspendableRequest(details);
-            },
-            this.denormalizeFilters({ urls: [ 'http://*/*', 'https://*/*' ] }),
-            [ 'blocking' ]
-        );
-    }
-    setOptions(/* options */) {
-    }
-    normalizeDetails(/* details */) {
-    }
-    denormalizeFilters(filters) {
-        const urls = filters.urls || [ '<all_urls>' ];
-        let types = filters.types;
-        if ( Array.isArray(types) ) {
-            types = this.denormalizeTypes(types);
-        }
-        if (
-            (this.validTypes.has('websocket')) &&
-            (types === undefined || types.indexOf('websocket') !== -1) &&
-            (urls.indexOf('<all_urls>') === -1)
-        ) {
-            if ( urls.indexOf('ws://*/*') === -1 ) {
-                urls.push('ws://*/*');
-            }
-            if ( urls.indexOf('wss://*/*') === -1 ) {
-                urls.push('wss://*/*');
-            }
-        }
-        return { types, urls };
-    }
-    denormalizeTypes(types) {
-        return types;
-    }
-    canonicalNameFromHostname(/* hn */) {
-    }
-    addListener(which, clientListener, filters, options) {
-        const actualFilters = this.denormalizeFilters(filters);
-        const actualListener = this.makeNewListenerProxy(clientListener);
-        browser.webRequest[which].addListener(
-            actualListener,
-            actualFilters,
-            options
-        );
-    }
-    onBeforeSuspendableRequest(details) {
-        if ( this.suspendableListener === undefined ) { return; }
-        return this.suspendableListener(details);
-    }
-    setSuspendableListener(listener) {
-        this.suspendableListener = listener;
-    }
-    removeListener(which, clientListener) {
-        const actualListener = this.listenerMap.get(clientListener);
-        if ( actualListener === undefined ) { return; }
-        this.listenerMap.delete(clientListener);
-        browser.webRequest[which].removeListener(actualListener);
-    }
-    makeNewListenerProxy(clientListener) {
-        const actualListener = details => {
-            this.normalizeDetails(details);
-            return clientListener(details);
-        };
-        this.listenerMap.set(clientListener, actualListener);
-        return actualListener;
-    }
-    suspendOneRequest() {
-    }
-    unsuspendAllRequests() {
-    }
-    suspend() {
-        this.suspendDepth += 1;
-    }
-    unsuspend({ all = false, discard = false } = {}) {
-        if ( this.suspendDepth === 0 ) { return; }
-        if ( all ) {
-            this.suspendDepth = 0;
-        } else {
-            this.suspendDepth -= 1;
-        }
-        if ( this.suspendDepth !== 0 ) { return; }
-        this.unsuspendAllRequests(discard);
-    }
-    static canSuspend() {
-        return false;
-    }
-};
+vAPI.messaging.start();
 
 /******************************************************************************/
 /******************************************************************************/
@@ -1307,6 +757,11 @@ vAPI.commands = browser.commands;
 // https://github.com/gorhill/uBlock/issues/900
 // Also, UC Browser: http://www.upsieutoc.com/image/WXuH
 
+// https://github.com/uBlockOrigin/uAssets/discussions/16939
+//   Use a cached version of admin settings, such that there is no blocking
+//   call on `storage.managed`. The side effect is that any changes to admin
+//   settings will require an extra extension restart to take effect.
+
 vAPI.adminStorage = (( ) => {
     if ( webext.storage.managed instanceof Object === false ) {
         return {
@@ -1315,17 +770,47 @@ vAPI.adminStorage = (( ) => {
             },
         };
     }
+    const cacheManagedStorage = async ( ) => {
+        let store;
+        try {
+            store = await webext.storage.managed.get();
+        } catch {
+        }
+        vAPI.storage.set({ cachedManagedStorage: store || {} });
+    };
+
     return {
         get: async function(key) {
             let bin;
             try {
-                bin = await webext.storage.managed.get(key);
-            } catch(ex) {
+                bin = await vAPI.storage.get('cachedManagedStorage') || {};
+                if ( Object.keys(bin).length === 0 ) {
+                    bin = await webext.storage.managed.get() || {};
+                } else {
+                    bin = bin.cachedManagedStorage;
+                }
+            } catch {
+                bin = {};
+            }
+            cacheManagedStorage();
+            if ( key === undefined || key === null ) {
+                return bin;
             }
             if ( typeof key === 'string' && bin instanceof Object ) {
                 return bin[key];
             }
-            return bin;
+            const out = {};
+            if ( Array.isArray(key) ) {
+                for ( const k of key ) {
+                    if ( bin[k] === undefined ) { continue; }
+                    out[k] = bin[k];
+                }
+                return out;
+            }
+            for ( const [ k, v ] of Object.entries(key) ) {
+                out[k] = bin[k] !== undefined ? bin[k] : v;
+            }
+            return out;
         }
     };
 })();
@@ -1343,22 +828,19 @@ vAPI.adminStorage = (( ) => {
 //       implementation at this point, but we override with the
 //       background-side implementation.
 vAPI.localStorage = {
-    start: async function() {
-        if ( this.cache instanceof Promise ) { return this.cache; }
-        if ( this.cache instanceof Object ) { return this.cache; }
-        this.cache = webext.storage.local.get('localStorage').then(bin => {
-            this.cache = bin instanceof Object &&
-                bin.localStorage instanceof Object
-                    ? bin.localStorage
-                    : {};
-        });
+    async start() {
+        if ( this.cache === undefined ) {
+            this.cache = vAPI.storage.get('localStorage').then(bin => {
+                this.cache = bin && bin.localStorage || {};
+            });
+        }
         return this.cache;
     },
-    clear: function() {
+    clear() {
         this.cache = {};
-        return webext.storage.local.set({ localStorage: this.cache });
+        return vAPI.storage.set({ localStorage: this.cache });
     },
-    getItem: function(key) {
+    getItem(key) {
         if ( this.cache instanceof Object === false ) {
             console.info(`localStorage.getItem('${key}') not ready`);
             return null;
@@ -1366,19 +848,19 @@ vAPI.localStorage = {
         const value = this.cache[key];
         return value !== undefined ? value : null;
     },
-    getItemAsync: async function(key) {
+    async getItemAsync(key) {
         await this.start();
         const value = this.cache[key];
-        return value !== undefined ? value : null;
+        return value ?? null;
     },
-    removeItem: async function(key) {
-        this.setItem(key);
+    removeItem(key) {
+        return this.setItem(key);
     },
-    setItem: async function(key, value = undefined) {
+    async setItem(key, value = undefined) {
         await this.start();
         if ( value === this.cache[key] ) { return; }
         this.cache[key] = value;
-        return webext.storage.local.set({ localStorage: this.cache });
+        return vAPI.storage.set({ localStorage: this.cache });
     },
     cache: undefined,
 };
@@ -1453,7 +935,7 @@ vAPI.cloud = (( ) => {
         try {
             bin = await webext.storage.sync.get(keys);
         } catch (reason) {
-            return reason;
+            return String(reason);
         }
         let chunkCount = 0;
         for ( let i = 0; i < maxChunkCountPerItem; i += 16 ) {
@@ -1477,10 +959,7 @@ vAPI.cloud = (( ) => {
 
     const push = async function(details) {
         const { datakey, data, encode } = details;
-        if (
-            data === undefined ||
-            typeof data === 'string' && data === ''
-        ) {
+        if ( data === undefined || typeof data === 'string' && data === '' ) {
             return deleteChunks(datakey, 0);
         }
         const item = {
@@ -1488,10 +967,9 @@ vAPI.cloud = (( ) => {
             tstamp: Date.now(),
             data,
         };
-        const json = JSON.stringify(item);
         const encoded = encode instanceof Function
-            ? await encode(json)
-            : json;
+            ? await encode(item)
+            : JSON.stringify(item);
 
         // Chunkify taking into account QUOTA_BYTES_PER_ITEM:
         //   https://developer.chrome.com/extensions/storage#property-sync
@@ -1511,7 +989,7 @@ vAPI.cloud = (( ) => {
         // operation to fail.
         try {
             await deleteChunks(datakey, chunkCount + 1);
-        } catch (reason) {
+        } catch {
         }
 
         // Push the data to browser-provided cloud storage.
@@ -1556,13 +1034,16 @@ vAPI.cloud = (( ) => {
             i += 1;
         }
         encoded = encoded.join('');
-        const json = decode instanceof Function
-            ? await decode(encoded)
-            : encoded;
+
         let entry = null;
         try {
-            entry = JSON.parse(json);
-        } catch(ex) {
+            if ( decode instanceof Function ) {
+                entry = await decode(encoded) || null;
+            }
+            if ( typeof entry === 'string' ) {
+                entry = JSON.parse(entry);
+            }
+        } catch {
         }
         return entry;
     };
@@ -1583,29 +1064,50 @@ vAPI.cloud = (( ) => {
                 webext.storage.sync.getBytesInUse(keys),
                 webext.storage.sync.getBytesInUse(null),
             ]);
-        } catch(ex) {
+        } catch {
         }
         if ( Array.isArray(results) === false ) { return; }
         return { used: results[0], total: results[1], max: QUOTA_BYTES };
     };
 
-    const getOptions = function(callback) {
-        if ( typeof callback !== 'function' ) { return; }
-        callback(options);
+    const getOptions = function() {
+        return options;
     };
 
-    const setOptions = function(details, callback) {
+    const setOptions = function(details) {
         if ( typeof details !== 'object' || details === null ) { return; }
 
         if ( typeof details.deviceName === 'string' ) {
             vAPI.localStorage.setItem('deviceName', details.deviceName);
             options.deviceName = details.deviceName;
         }
-
-        getOptions(callback);
+        return getOptions();
     };
 
     return { push, pull, used, getOptions, setOptions };
 })();
+
+/******************************************************************************/
+/******************************************************************************/
+
+vAPI.alarms = {
+    create(...args) {
+        webext.alarms.create(...args);
+    },
+    createIfNotPresent(name, ...args) {
+        webext.alarms.get(name).then(details => {
+            if ( details !== undefined ) { return; }
+            webext.alarms.create(name, ...args);
+        });
+    },
+    async clear(...args) {
+        return webext.alarms.clear(...args);
+    },
+    onAlarm: {
+        addListener(...args) {
+            webext.alarms.onAlarm.addListener(...args);
+        },
+    },
+};
 
 /******************************************************************************/

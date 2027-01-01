@@ -1,6 +1,6 @@
 /*******************************************************************************
 
-    uBlock Origin - a browser extension to block requests.
+    uBlock Origin - a comprehensive, efficient content blocker
     Copyright (C) 2014-present Raymond Hill
 
     This program is free software: you can redistribute it and/or modify
@@ -19,47 +19,41 @@
     Home: https://github.com/gorhill/uBlock
 */
 
-'use strict';
-
-/******************************************************************************/
-
-import publicSuffixList from '../lib/publicsuffixlist/publicsuffixlist.js';
-import punycode from '../lib/punycode.js';
-
-import cacheStorage from './cachestorage.js';
-import cosmeticFilteringEngine from './cosmetic-filtering.js';
-import htmlFilteringEngine from './html-filtering.js';
-import logger from './logger.js';
-import lz4Codec from './lz4.js';
-import io from './assets.js';
-import scriptletFilteringEngine from './scriptlet-filtering.js';
-import staticExtFilteringEngine from './static-ext-filtering.js';
-import staticFilteringReverseLookup from './reverselookup.js';
-import staticNetFilteringEngine from './static-net-filtering.js';
-import µb from './background.js';
-import webRequest from './traffic.js';
-import { denseBase64 } from './base64-custom.js';
-import { redirectEngine } from './redirect-engine.js';
-import { StaticFilteringParser } from './static-filtering-parser.js';
-
-import {
-    permanentFirewall,
-    sessionFirewall,
-    permanentSwitches,
-    sessionSwitches,
-    permanentURLFiltering,
-    sessionURLFiltering,
-} from './filtering-engines.js';
+import * as frameManager from './vapi-contexts.js';
+import * as s14e from './s14e-serializer.js';
+import * as sfp from './static-filtering-parser.js';
 
 import {
     domainFromHostname,
     domainFromURI,
-    entityFromDomain,
     hostnameFromURI,
     isNetworkURI,
 } from './uri-utils.js';
 
-import './benchmarks.js';
+import {
+    permanentFirewall,
+    permanentSwitches,
+    permanentURLFiltering,
+    sessionFirewall,
+    sessionSwitches,
+    sessionURLFiltering,
+} from './filtering-engines.js';
+
+import cacheStorage from './cachestorage.js';
+import cosmeticFilteringEngine from './cosmetic-filtering.js';
+import { filteringBehaviorChanged } from './broadcast.js';
+import { getTrustedTokens } from './trusted-tokens.js';
+import htmlFilteringEngine from './html-filtering.js';
+import { i18n$ } from './i18n.js';
+import io from './assets.js';
+import logger from './logger.js';
+import publicSuffixList from './publicsuffix.js';
+import punycode from '../lib/punycode.js';
+import { redirectEngine } from './redirect-engine.js';
+import scriptletFilteringEngine from './scriptlet-filtering.js';
+import { staticFilteringReverseLookup } from './reverselookup.js';
+import webRequest from './traffic.js';
+import µb from './background.js';
 
 /******************************************************************************/
 
@@ -72,124 +66,87 @@ import './benchmarks.js';
 /******************************************************************************/
 /******************************************************************************/
 
+const browser = globalThis.browser ?? globalThis.chrome;
+
 // Default handler
 //      privileged
 
 {
 // >>>>> start of local scope
 
-const clickToLoad = function(request, sender) {
+function clickToLoad(request, sender) {
     const { tabId, frameId } = sender;
     if ( tabId === undefined || frameId === undefined ) { return false; }
     const pageStore = µb.pageStoreFromTabId(tabId);
     if ( pageStore === null ) { return false; }
     pageStore.clickToLoad(frameId, request.frameURL);
     return true;
-};
+}
 
-const getDomainNames = function(targets) {
+function getDomainNames(targets) {
     return targets.map(target => {
         if ( typeof target !== 'string' ) { return ''; }
         return target.indexOf('/') !== -1
             ? domainFromURI(target) || ''
             : domainFromHostname(target) || target;
     });
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request, sender) {
     switch ( request.what ) {
-    case 'getAssetContent':
-        // https://github.com/chrisaljoudi/uBlock/issues/417
-        io.get(request.url, {
+    case 'getAssetContent': {
+        const result = await io.get(request.url, {
             dontCache: true,
             needSourceURL: true,
-        }).then(result => {
-            callback(result);
         });
-        return;
-
-    case 'listsFromNetFilter':
-        staticFilteringReverseLookup.fromNetFilter(
-            request.rawFilter
-        ).then(response => {
-            callback(response);
-        });
-        return;
-
-    case 'listsFromCosmeticFilter':
-        staticFilteringReverseLookup.fromExtendedFilter(
-            request
-        ).then(response => {
-            callback(response);
-        });
-        return;
-
-    case 'reloadAllFilters':
-        µb.loadFilterLists().then(( ) => { callback(); });
-        return;
-
-    case 'scriptlet':
-        vAPI.tabs.executeScript(request.tabId, {
-            file: `/js/scriptlets/${request.scriptlet}.js`
-        }).then(result => {
-            callback(result);
-        });
-        return;
-
-    case 'snfeBenchmark':
-        µb.benchmarkStaticNetFiltering({ redirectEngine }).then(result => {
-            callback(result);
-        });
-        return;
-
-    default:
-        break;
+        result.trustedSource = µb.isTrustedList(result.assetKey);
+        return result;
     }
 
-    // Sync
-    let response;
+    case 'listsFromNetFilter':
+        return staticFilteringReverseLookup.fromNetFilter(request.rawFilter);
 
-    switch ( request.what ) {
+    case 'listsFromCosmeticFilter':
+        return staticFilteringReverseLookup.fromExtendedFilter(request);
+
+    case 'reloadAllFilters':
+        await µb.loadFilterLists();
+        return;
+
+    case 'scriptlet': {
+        return vAPI.tabs.executeScript(request.tabId, {
+            file: `/js/scriptlets/${request.scriptlet}.js`
+        });
+    }
+
     case 'applyFilterListSelection':
-        response = µb.applyFilterListSelection(request);
-        break;
+        return µb.applyFilterListSelection(request);
 
     case 'clickToLoad':
-        response = clickToLoad(request, sender);
-        break;
+        return clickToLoad(request, sender);
 
     case 'createUserFilter':
         µb.createUserFilters(request);
         break;
 
-    case 'forceUpdateAssets':
-        µb.scheduleAssetUpdater(0);
-        io.updateStart({
-            delay: µb.hiddenSettings.manualUpdateAssetFetchPeriod
-        });
-        break;
-
     case 'getAppData':
-        response = {
-            name: browser.runtime.getManifest().name,
+        return {
+            name: self.browser.runtime.getManifest().name,
             version: vAPI.app.version,
             canBenchmark: µb.hiddenSettings.benchmarkDatasetURL !== 'unset',
         };
-        break;
 
     case 'getDomainNames':
-        response = getDomainNames(request.targets);
-        break;
+        return getDomainNames(request.targets);
+
+    case 'getTrustedTokens':
+        return Array.from(getTrustedTokens());
 
     case 'getWhitelist':
-        response = {
-            whitelist: µb.arrayFromWhitelist(µb.netWhitelist),
-            whitelistDefault: µb.netWhitelistDefault,
-            reBadHostname: µb.reWhitelistBadHostname.source,
-            reHostnameExtractor: µb.reWhitelistHostnameExtractor.source
+        return {
+            whitelist: µb.trustedSites.toLines(),
+            whitelistDefault: µb.defaultTrustedSiteDirectives,
         };
-        break;
 
     case 'launchElementPicker':
         // Launched from some auxiliary pages, clear context menu coords.
@@ -197,22 +154,38 @@ const onMessage = function(request, sender, callback) {
         µb.elementPickerExec(request.tabId, 0, request.targetURL, request.zap);
         break;
 
+    case 'loggerDisabled':
+        µb.clearInMemoryFilters();
+        break;
+
     case 'gotoURL':
         µb.openNewTab(request.details);
         break;
 
-    case 'reloadTab':
-        if ( vAPI.isBehindTheSceneTabId(request.tabId) === false ) {
-            vAPI.tabs.reload(request.tabId, request.bypassCache === true);
-            if ( request.select && vAPI.tabs.select ) {
-                vAPI.tabs.select(request.tabId);
-            }
+    case 'readyToFilter':
+        return µb.readyToFilter;
+
+    // https://github.com/uBlockOrigin/uBlock-issues/issues/1954
+    //   In case of document-blocked page, navigate to blocked URL instead
+    //   of forcing a reload.
+    case 'reloadTab': {
+        if ( request.tabId === frameManager.TAB_ID_NONE ) { break; }
+        const { tabId, bypassCache, url, select } = request;
+        const tab = await vAPI.tabs.get(tabId);
+        if ( url && tab && url !== tab.url ) {
+            vAPI.tabs.replace(tabId, url);
+        } else {
+            vAPI.tabs.reload(tabId, bypassCache === true);
+        }
+        if ( select && vAPI.tabs.select ) {
+            vAPI.tabs.select(tabId);
         }
         break;
-
+    }
     case 'setWhitelist':
-        µb.netWhitelist = µb.whitelistFromString(request.whitelist);
+        µb.trustedSites.fromText(request.whitelist);
         µb.saveWhitelist();
+        filteringBehaviorChanged();
         break;
 
     case 'toggleHostnameSwitch':
@@ -224,17 +197,16 @@ const onMessage = function(request, sender, callback) {
         break;
 
     case 'uiStyles':
-        response = {
+        return {
             uiAccentCustom: µb.userSettings.uiAccentCustom,
             uiAccentCustom0: µb.userSettings.uiAccentCustom0,
             uiAccentStylesheet: µb.uiAccentStylesheet,
             uiStyles: µb.hiddenSettings.uiStyles,
             uiTheme: µb.userSettings.uiTheme,
         };
-        break;
 
-    case 'userSettings':
-        response = µb.changeUserSettings(request.name, request.value);
+    case 'userSettings': {
+        const response = µb.changeUserSettings(request.name, request.value);
         if ( response instanceof Object ) {
             if ( vAPI.net.canUncloakCnames !== true ) {
                 response.cnameUncloakEnabled = undefined;
@@ -242,22 +214,13 @@ const onMessage = function(request, sender, callback) {
             response.canLeakLocalIPAddresses =
                 vAPI.browserSettings.canLeakLocalIPAddresses === true;
         }
-        break;
-
-    case 'snfeDump':
-        response = staticNetFilteringEngine.dump();
-        break;
-
-    case 'cfeDump':
-        response = cosmeticFilteringEngine.dump();
-        break;
+        return response;
+    }
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
-
-    callback(response);
-};
+}
 
 vAPI.messaging.setup(onMessage);
 
@@ -274,20 +237,20 @@ vAPI.messaging.setup(onMessage);
 {
 // >>>>> start of local scope
 
-const createCounts = ( ) => {
+function createCounts() {
     return {
         blocked: { any: 0, frame: 0, script: 0 },
         allowed: { any: 0, frame: 0, script: 0 },
     };
-};
+}
 
-const getHostnameDict = function(hostnameDetailsMap, out) {
+function getHostnameDict(hostnameDetailsMap, out) {
     const hnDict = Object.create(null);
     const cnMap = [];
 
     const createDictEntry = (domain, hostname, details) => {
         const cname = vAPI.net.canonicalNameFromHostname(hostname);
-        if ( cname !== undefined ) {
+        if ( cname ) {
             cnMap.push([ cname, hostname ]);
         }
         hnDict[hostname] = { domain, counts: details.counts };
@@ -308,7 +271,7 @@ const getHostnameDict = function(hostnameDetailsMap, out) {
 
     out.hostnameDict = hnDict;
     out.cnameMap = cnMap;
-};
+}
 
 const firewallRuleTypes = [
     '*',
@@ -320,7 +283,7 @@ const firewallRuleTypes = [
     '3p-frame',
 ];
 
-const getFirewallRules = function(src, out) {
+function getFirewallRules(src, out) {
     const ruleset = out.firewallRules = {};
     const df = sessionFirewall;
 
@@ -344,11 +307,12 @@ const getFirewallRules = function(src, out) {
         r = df.lookupRuleData(src, des, '*');
         if ( r !== undefined ) { ruleset[`. ${des} *`] = r; }
     }
-};
+}
 
-const popupDataFromTabId = function(tabId, tabTitle) {
-    const tabContext = µb.tabContextManager.mustLookup(tabId);
-    const rootHostname = tabContext.rootHostname;
+function popupDataFromTabId(tabId, tabTitle) {
+    const topURL = frameManager.getTopURL(tabId) ?? 'https://behind-the-scene/';
+    const normalizedURL = frameManager.normalizeURL(topURL, tabId);
+    const rootHostname = hostnameFromURI(normalizedURL);
     const µbus = µb.userSettings;
     const µbhs = µb.hiddenSettings;
     const r = {
@@ -358,23 +322,25 @@ const popupDataFromTabId = function(tabId, tabTitle) {
         colorBlindFriendly: µbus.colorBlindFriendly,
         cosmeticFilteringSwitch: false,
         firewallPaneMinimized: µbus.firewallPaneMinimized,
-        globalAllowedRequestCount: µb.localSettings.allowedRequestCount,
-        globalBlockedRequestCount: µb.localSettings.blockedRequestCount,
+        globalAllowedRequestCount: µb.requestStats.allowedCount,
+        globalBlockedRequestCount: µb.requestStats.blockedCount,
         fontSize: µbhs.popupFontSize,
         godMode: µbhs.filterAuthorMode,
-        netFilteringSwitch: false,
-        rawURL: tabContext.rawURL,
-        pageURL: tabContext.normalURL,
+        isTrustedSite: true,
+        userFiltersAreEnabled: µb.userFiltersAreEnabled(),
+        rawURL: topURL,
+        pageURL: normalizedURL,
         pageHostname: rootHostname,
-        pageDomain: tabContext.rootDomain,
+        pageDomain: domainFromHostname(rootHostname),
         popupBlockedCount: 0,
         popupPanelSections: µbus.popupPanelSections,
         popupPanelDisabledSections: µbhs.popupPanelDisabledSections,
         popupPanelLockedSections: µbhs.popupPanelLockedSections,
         popupPanelHeightMode: µbhs.popupPanelHeightMode,
-        tabId: tabId,
-        tabTitle: tabTitle,
-        tooltipsDisabled: µbus.tooltipsDisabled
+        popupPanelOrientation: µbhs.popupPanelOrientation,
+        tabId,
+        tabTitle,
+        tooltipsDisabled: µbus.tooltipsDisabled,
     };
 
     if ( µbhs.uiPopupConfig !== 'unset' ) {
@@ -383,10 +349,12 @@ const popupDataFromTabId = function(tabId, tabTitle) {
 
     const pageStore = µb.pageStoreFromTabId(tabId);
     if ( pageStore ) {
+        r.pageURL = pageStore.normalURL;
+        r.hasUnprocessedRequest = pageStore.hasUnprocessedRequest;
         r.pageCounts = pageStore.counts;
-        r.netFilteringSwitch = pageStore.getNetFilteringSwitch();
+        r.isTrustedSite = pageStore.isTrusted();
         getHostnameDict(pageStore.getAllHostnameDetails(), r);
-        r.contentLastModified = pageStore.contentLastModified;
+        r.contentToken = pageStore.contentToken;
         getFirewallRules(rootHostname, r);
         r.canElementPicker = isNetworkURI(r.rawURL);
         r.noPopups = sessionSwitches.evaluateZ(
@@ -429,9 +397,9 @@ const popupDataFromTabId = function(tabId, tabTitle) {
         ) === false;
     }
     return r;
-};
+}
 
-const popupDataFromRequest = async function(request) {
+async function popupDataFromRequest(request) {
     if ( request.tabId ) {
         return popupDataFromTabId(request.tabId, '');
     }
@@ -445,9 +413,9 @@ const popupDataFromRequest = async function(request) {
         tabTitle = tab.title || '';
     }
     return popupDataFromTabId(tabId, tabTitle);
-};
+}
 
-const getElementCount = async function(tabId, what) {
+async function getElementCount(tabId, what) {
     const results = await vAPI.tabs.executeScript(tabId, {
         allFrames: true,
         file: `/js/scriptlets/dom-survey-${what}.js`,
@@ -462,52 +430,88 @@ const getElementCount = async function(tabId, what) {
     }
 
     return total;
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function launchReporter(request) {
+    const pageStore = µb.pageStoreFromTabId(request.tabId);
+    if ( pageStore === null ) { return; }
+    if ( pageStore.hasUnprocessedRequest ) {
+        request.popupPanel.hasUnprocessedRequest = true;
+    }
+
+    const entries = await io.getUpdateAges({
+        filters: µb.selectedFilterLists.slice()
+    });
+    const shouldUpdateLists = [];
+    for ( const entry of entries ) {
+        if ( entry.age < (2 * 60 * 60 * 1000) ) { continue; }
+        shouldUpdateLists.push(entry.assetKey);
+    }
+
+    // https://github.com/gorhill/uBlock/commit/6efd8eb#commitcomment-107523558
+    //   Important: for whatever reason, not using `document_start` causes the
+    //   Promise returned by `tabs.executeScript()` to resolve only when the
+    //   associated tab is closed.
+    const cosmeticSurveyResults = await vAPI.tabs.executeScript(request.tabId, {
+        allFrames: true,
+        file: '/js/scriptlets/cosmetic-report.js',
+        matchAboutBlank: true,
+        runAt: 'document_start',
+    });
+
+    const filters = cosmeticSurveyResults.reduce((a, v) => {
+        if ( Array.isArray(v) ) { a.push(...v); }
+        return a;
+    }, []);
+    // Remove duplicate, truncate too long filters.
+    if ( filters.length !== 0 ) {
+        request.popupPanel.extended = Array.from(
+            new Set(filters.map(s => s.length <= 64 ? s : `${s.slice(0, 64)}…`))
+        );
+    }
+
+    const supportURL = new URL(vAPI.getURL('support.html'));
+    supportURL.searchParams.set('pageURL', request.pageURL);
+    supportURL.searchParams.set('popupPanel', JSON.stringify(request.popupPanel));
+    if ( shouldUpdateLists.length ) {
+        supportURL.searchParams.set('shouldUpdateLists', JSON.stringify(shouldUpdateLists));
+    }
+    return supportURL.href;
+}
+
+async function onMessage(request) {
     switch ( request.what ) {
     case 'getHiddenElementCount':
-        getElementCount(request.tabId, 'elements').then(count => {
-            callback(count);
-        });
-        return;
+        return getElementCount(request.tabId, 'elements');
 
     case 'getScriptCount':
-        getElementCount(request.tabId, 'scripts').then(count => {
-            callback(count);
-        });
-        return;
+        return getElementCount(request.tabId, 'scripts');
 
     case 'getPopupData':
-        popupDataFromRequest(request).then(popupData => {
-            callback(popupData);
-        });
-        return;
+        return popupDataFromRequest(request);
 
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
-
-    switch ( request.what ) {
-    case 'hasPopupContentChanged': {
-        const pageStore = µb.pageStoreFromTabId(request.tabId);
-        const lastModified = pageStore ? pageStore.contentLastModified : 0;
-        response = lastModified !== request.contentLastModified;
-        break;
-    }
-    case 'launchReporter': {
+    case 'dismissUnprocessedRequest': {
         const pageStore = µb.pageStoreFromTabId(request.tabId);
         if ( pageStore === null ) { break; }
-        const supportURL = new URL(vAPI.getURL('support.html'));
-        supportURL.searchParams.set('pageURL', request.pageURL);
-        supportURL.searchParams.set('popupPanel', request.popupPanel);
-        µb.openNewTab({ url: supportURL.href, select: true, index: -1 });
+        pageStore.hasUnprocessedRequest = false;
+        µb.updateToolbarIcon(request.tabId, 0b110);
         break;
     }
+
+    case 'hasPopupContentChanged': {
+        const pageStore = µb.pageStoreFromTabId(request.tabId);
+        const contentToken = pageStore?.contentToken ?? 0;
+        return contentToken !== request.contentToken;
+    }
+
+    case 'launchReporter': {
+        launchReporter(request).then(url => {
+            if ( typeof url !== 'string' ) { return; }
+            µb.openNewTab({ url, select: true, index: -1 });
+        });
+        break;
+    }
+
     case 'revertFirewallRules':
         // TODO: use Set() to message around sets of hostnames
         sessionFirewall.copyRules(
@@ -525,8 +529,7 @@ const onMessage = function(request, sender, callback) {
             'net'
         );
         µb.updateToolbarIcon(request.tabId, 0b100);
-        response = popupDataFromTabId(request.tabId);
-        break;
+        return popupDataFromTabId(request.tabId);
 
     case 'saveFirewallRules':
         // TODO: use Set() to message around sets of hostnames
@@ -551,22 +554,16 @@ const onMessage = function(request, sender, callback) {
 
     case 'toggleHostnameSwitch':
         µb.toggleHostnameSwitch(request);
-        response = popupDataFromTabId(request.tabId);
-        break;
+        return popupDataFromTabId(request.tabId);
 
     case 'toggleFirewallRule':
         µb.toggleFirewallRule(request);
-        response = popupDataFromTabId(request.tabId);
-        break;
+        return popupDataFromTabId(request.tabId);
 
-    case 'toggleNetFiltering': {
+    case 'toggleTrustedStatus': {
         const pageStore = µb.pageStoreFromTabId(request.tabId);
         if ( pageStore ) {
-            pageStore.toggleNetFilteringSwitch(
-                request.url,
-                request.scope,
-                request.state
-            );
+            pageStore.toggleTrustedStatus(request.url, request.scope, request.state);
             µb.updateToolbarIcon(request.tabId, 0b111);
         }
         break;
@@ -574,12 +571,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'popupPanel',
+vAPI.messaging.listen({ name: 'popupPanel',
     listener: onMessage,
     privileged: true,
 });
@@ -597,49 +591,48 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const retrieveContentScriptParameters = async function(sender, request) {
+async function retrieveContentScriptParameters(sender, request) {
     if ( µb.readyToFilter !== true ) { return; }
     const { tabId, frameId } = sender;
     if ( tabId === undefined || frameId === undefined ) { return; }
 
     const pageStore = µb.pageStoreFromTabId(tabId);
-    if ( pageStore === null || pageStore.getNetFilteringSwitch() === false ) {
-        return;
-    }
+    if ( pageStore === null || pageStore.isTrusted() ) { return; }
 
     // A content script may not always be able to successfully look up the
     // effective context, hence in such case we try again to look up here
     // using cached information about embedded frames.
-    if ( frameId !== 0 && request.url.startsWith('about:') ) {
-        request.url = pageStore.getEffectiveFrameURL(sender);
+    if ( frameId !== 0 ) {
+        request.url = frameManager.getEffectiveURL(tabId, frameId);
     }
 
-    const noSpecificCosmeticFiltering =
-        pageStore.shouldApplySpecificCosmeticFilters(frameId) === false;
-    const noGenericCosmeticFiltering =
-        pageStore.shouldApplyGenericCosmeticFilters(frameId) === false;
-
+    const cosmeticFiltering = pageStore.getCosmeticFiltering(frameId);
     const response = {
         collapseBlocked: µb.userSettings.collapseBlocked,
-        noGenericCosmeticFiltering,
-        noSpecificCosmeticFiltering,
+        noGenericCosmeticFiltering: cosmeticFiltering.generic !== true,
+        noSpecificCosmeticFiltering: cosmeticFiltering.specific !== true,
     };
 
     request.tabId = tabId;
     request.frameId = frameId;
     request.hostname = hostnameFromURI(request.url);
     request.domain = domainFromHostname(request.hostname);
-    request.entity = entityFromDomain(request.domain);
+    request.ancestors = frameManager.getAncestors({ tabId, frameId }).map(a => {
+        a.hostname = hostnameFromURI(a.url);
+        a.domain = domainFromHostname(a.hostname);
+    });
 
-    response.specificCosmeticFilters =
+    const scf = response.specificCosmeticFilters =
         cosmeticFilteringEngine.retrieveSpecificSelectors(request, response);
 
     // The procedural filterer's code is loaded only when needed and must be
     // present before returning response to caller.
     if (
-        Array.isArray(response.specificCosmeticFilters.proceduralFilters) || (
-            logger.enabled &&
-            response.specificCosmeticFilters.exceptedFilters.length !== 0
+        scf.proceduralFilters.length !== 0 || (
+            logger.enabled && (
+                scf.convertedProceduralFilters.length !== 0 ||
+                scf.exceptedFilters.length !== 0                
+            )
         )
     ) {
         await vAPI.tabs.executeScript(tabId, {
@@ -651,25 +644,16 @@ const retrieveContentScriptParameters = async function(sender, request) {
         });
     }
 
-    // https://github.com/uBlockOrigin/uBlock-issues/issues/688#issuecomment-748179731
-    //   For non-network URIs, scriptlet injection is deferred to here. The
-    //   effective URL is available here in `request.url`.
-    if (
-        µb.canInjectScriptletsNow === false ||
-        isNetworkURI(sender.frameURL) === false
-    ) {
-        scriptletFilteringEngine.injectNow(request);
-    }
-
     // https://github.com/NanoMeow/QuickReports/issues/6#issuecomment-414516623
     //   Inject as early as possible to make the cosmetic logger code less
     //   sensitive to the removal of DOM nodes which may match injected
     //   cosmetic filters.
     if ( logger.enabled ) {
-        if (
-            noSpecificCosmeticFiltering === false ||
-            noGenericCosmeticFiltering === false
-        ) {
+        const filters = scriptletFilteringEngine.retrieve(request);
+        if ( filters ) {
+            scriptletFilteringEngine.toLogger(request, filters);
+        }
+        if ( cosmeticFiltering.specific || cosmeticFiltering.generic ) {
             vAPI.tabs.executeScript(tabId, {
                 allFrames: false,
                 file: '/js/scriptlets/cosmetic-logger.js',
@@ -681,56 +665,61 @@ const retrieveContentScriptParameters = async function(sender, request) {
     }
 
     return response;
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
-    switch ( request.what ) {
-    case 'retrieveContentScriptParameters':
-        return retrieveContentScriptParameters(
-            sender,
-            request
-        ).then(response => {
-            callback(response);
-        });
-    default:
-        break;
-    }
-
+async function onMessage(request, sender) {
     const pageStore = µb.pageStoreFromTabId(sender.tabId);
 
-    // Sync
-    let response;
-
     switch ( request.what ) {
+    case 'retrieveContentScriptParameters':
+        return retrieveContentScriptParameters(sender, request);
+
     case 'cosmeticFiltersInjected':
         cosmeticFilteringEngine.addToSelectorCache(request);
         break;
 
-    case 'getCollapsibleBlockedRequests':
-        response = {
+    case 'disableGenericCosmeticFilteringSurveyor':
+        cosmeticFilteringEngine.disableSurveyor(request);
+        break;
+
+    case 'getCollapsibleBlockedRequests': {
+        const response = {
             id: request.id,
             hash: request.hash,
             netSelectorCacheCountMax:
                 cosmeticFilteringEngine.netSelectorCacheCountMax,
         };
-        if (
-            µb.userSettings.collapseBlocked &&
-            pageStore && pageStore.getNetFilteringSwitch()
-        ) {
-            pageStore.getBlockedResources(request, response);
+        if ( µb.userSettings.collapseBlocked ) {
+            if ( pageStore && pageStore.isNotTrusted() ) {
+                pageStore.getBlockedResources(request, response);
+            }
         }
-        break;
+        return response;
+    }
 
     case 'maybeGoodPopup':
         µb.maybeGoodPopup.tabId = sender.tabId;
         µb.maybeGoodPopup.url = request.url;
         break;
 
-    case 'shouldRenderNoscriptTags':
+    case 'messageToLogger':
+        if ( logger.enabled !== true ) { break; }
+        logger.writeOne({
+            tabId: sender.tabId,
+            realm: 'message',
+            type: request.type || 'info',
+            keywords: [ 'scriptlet' ],
+            text: request.text,
+        });
+        break;
+
+    case 'shouldRenderNoscriptTags': {
         if ( pageStore === null ) { break; }
+        if ( µb.hiddenSettings.noScriptingCSP !== µb.hiddenSettingsDefault.noScriptingCSP ) {
+            break;
+        }
         const fctxt = µb.filteringContext.fromTabId(sender.tabId);
-        if ( pageStore.filterScripting(fctxt, undefined) ) {
+        if ( pageStore.filterScripting(fctxt) ) {
             vAPI.tabs.executeScript(sender.tabId, {
                 file: '/js/scriptlets/noscript-spoof.js',
                 frameId: sender.frameId,
@@ -738,24 +727,20 @@ const onMessage = function(request, sender, callback) {
             });
         }
         break;
-
+    }
     case 'retrieveGenericCosmeticSelectors':
         request.tabId = sender.tabId;
         request.frameId = sender.frameId;
-        response = {
+        return {
             result: cosmeticFilteringEngine.retrieveGenericSelectors(request),
         };
-        break;
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'contentscript',
+vAPI.messaging.listen({ name: 'contentscript',
     listener: onMessage,
 });
 
@@ -772,36 +757,63 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const onMessage = function(request, sender, callback) {
-    // Async
+// Pairing content script with extension page (picker user interface):
+// 1. Content script requests pairing
+// 2. Main process receives request from content script and stores data
+//    required to message back content script directly
+// 3. Extension page (picker user interface) requests pairing
+// 4. Main process receives request from extension page: message back
+//    pending content script that the extension page is paired
+// 5. Content script established direct communication with extension page
+//    using unique one-time pairing password
+// This avoids having to rely on `onload` events to establish communication.
+const contextPairing = {
+    password: '',
+    tabId: 0,
+    frameId: 0,
+    time: 0
+};
+
+async function onMessage(request, sender) {
     switch ( request.what ) {
     // The procedural filterer must be present in case the user wants to
     // type-in custom filters.
-    case 'elementPickerArguments':
-        return vAPI.tabs.executeScript(sender.tabId, {
+    case 'elementPickerArguments': {
+        await vAPI.tabs.executeScript(sender.tabId, {
             allFrames: false,
             file: '/js/contentscript-extra.js',
             frameId: sender.frameId,
             matchAboutBlank: true,
             runAt: 'document_start',
-        }).then(( ) => {
-            callback({
-                target: µb.epickerArgs.target,
-                mouse: µb.epickerArgs.mouse,
-                zap: µb.epickerArgs.zap,
-                eprom: µb.epickerArgs.eprom,
-                pickerURL: vAPI.getURL(`/web_accessible_resources/epicker-ui.html?secret=${vAPI.warSecret()}`),
-            });
-            µb.epickerArgs.target = '';
         });
-    default:
-        break;
+        const response = {
+            target: µb.epickerArgs.target,
+            mouse: µb.epickerArgs.mouse,
+            zap: µb.epickerArgs.zap,
+            eprom: µb.epickerArgs.eprom,
+            url: `${vAPI.net.getWarURL('epicker-ui.html')}`,
+        };
+        µb.epickerArgs.target = '';
+        return response;
     }
 
-    // Sync
-    let response;
-
-    switch ( request.what ) {
+    case 'elementPickerPairing': {
+        const now = Date.now();
+        if ( request.contentScript ) {
+            contextPairing.password = self.crypto.randomUUID();
+            contextPairing.tabId = sender.tabId;
+            contextPairing.frameId = sender.frameId;
+            contextPairing.time = now;
+            return { password: contextPairing.password };
+        }
+        const succeed = (now - contextPairing.time) < 2000;
+        if ( succeed === false ) { return; }
+        browser.tabs.sendMessage(contextPairing.tabId,
+            { what: 'elementPickerPairing', succeed },
+            { frameId: contextPairing.frameId }
+        );
+        return { password: contextPairing.password };
+    }
     case 'elementPickerEprom':
         µb.epickerArgs.eprom = request;
         break;
@@ -809,12 +821,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'elementPicker',
+vAPI.messaging.listen({ name: 'elementPicker',
     listener: onMessage,
 });
 
@@ -831,95 +840,61 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const fromBase64 = function(encoded) {
-    if ( typeof encoded !== 'string' ) {
-        return Promise.resolve(encoded);
-    }
+async function fromBase64(encoded) {
+    if ( typeof encoded !== 'string' ) { return encoded; }
+    const { denseBase64 } = await import('./base64-custom.js');
     let u8array;
     try {
         u8array = denseBase64.decode(encoded);
-    } catch(ex) {
+    } catch {
     }
-    return Promise.resolve(u8array !== undefined ? u8array : encoded);
-};
+    return u8array ?? encoded;
+}
 
-const toBase64 = function(data) {
-    const value = data instanceof Uint8Array
-        ? denseBase64.encode(data)
-        : data;
-    return Promise.resolve(value);
-};
-
-const compress = function(json) {
-    return lz4Codec.encode(json, toBase64);
-};
-
-const decompress = function(encoded) {
-    return lz4Codec.decode(encoded, fromBase64);
-};
-
-const onMessage = function(request, sender, callback) {
+async function onMessage(request) {
     // Cloud storage support is optional.
-    if ( µb.cloudStorageSupported !== true ) {
-        callback();
-        return;
-    }
+    if ( µb.cloudStorageSupported !== true ) { return; }
 
-    // Async
     switch ( request.what ) {
-    case 'cloudGetOptions':
-        vAPI.cloud.getOptions(function(options) {
-            options.enabled = µb.userSettings.cloudStorageEnabled === true;
-            callback(options);
-        });
-        return;
+    case 'cloudGetOptions': {
+        const options = vAPI.cloud.getOptions();
+        options.enabled = µb.userSettings.cloudStorageEnabled === true;
+        return options;
+    }
 
     case 'cloudSetOptions':
-        vAPI.cloud.setOptions(request.options, callback);
-        return;
+        return vAPI.cloud.setOptions(request.options);
 
     case 'cloudPull':
-        request.decode = decompress;
-        return vAPI.cloud.pull(request).then(result => {
-            callback(result);
-        });
+        request.decode = async encoded => {
+            if ( s14e.isSerialized(encoded) ) {
+                return s14e.deserializeAsync(encoded, { thread: true });
+            }
+            // Legacy decoding: needs to be kept around for the foreseeable future.
+            const { lz4Codec } = await import('./lz4.js');
+            return lz4Codec.decode(encoded, fromBase64);
+        };
+        return vAPI.cloud.pull(request);
 
     case 'cloudPush':
-        if ( µb.hiddenSettings.cloudStorageCompression ) {
-            request.encode = compress;
-        }
-        return vAPI.cloud.push(request).then(result => {
-            callback(result);
-        });
+        request.encode = data => {
+            const options = {
+                compress: µb.hiddenSettings.cloudStorageCompression,
+                thread: true,
+            };
+            return s14e.serializeAsync(data, options);
+        };
+        return vAPI.cloud.push(request);
 
     case 'cloudUsed':
-        return vAPI.cloud.used(request.datakey).then(result => {
-            callback(result);
-        });
-
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
-
-    switch ( request.what ) {
-    // For when cloud storage is disabled.
-    case 'cloudPull':
-        // fallthrough
-    case 'cloudPush':
-        break;
+        return vAPI.cloud.used(request.datakey);
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'cloudWidget',
+vAPI.messaging.listen({ name: 'cloudWidget',
     listener: onMessage,
     privileged: true,
 });
@@ -938,15 +913,15 @@ vAPI.messaging.listen({
 // >>>>> start of local scope
 
 // Settings
-const getLocalData = async function() {
+async function getLocalData() {
     const data = Object.assign({}, µb.restoreBackupSettings);
     data.storageUsed = await µb.getBytesInUse();
     data.cloudStorageSupported = µb.cloudStorageSupported;
     data.privacySettingsSupported = µb.privacySettingsSupported;
     return data;
-};
+}
 
-const backupUserData = async function() {
+async function backupUserData() {
     const userFilters = await µb.loadUserFilters();
 
     const userData = {
@@ -957,14 +932,14 @@ const backupUserData = async function() {
         selectedFilterLists: µb.selectedFilterLists,
         hiddenSettings:
             µb.getModifiedSettings(µb.hiddenSettings, µb.hiddenSettingsDefault),
-        whitelist: µb.arrayFromWhitelist(µb.netWhitelist),
+        whitelist: µb.trustedSites.toLines(),
         dynamicFilteringString: permanentFirewall.toString(),
         urlFilteringString: permanentURLFiltering.toString(),
         hostnameSwitchesString: permanentSwitches.toString(),
-        userFilters: userFilters.content,
+        userFilters: userFilters.content.split('\n'),
     };
 
-    const filename = vAPI.i18n('aboutBackupFilename')
+    const filename = i18n$('aboutBackupFilename')
         .replace('{{datetime}}', µb.dateNowToSensibleString())
         .replace(/ +/g, '_');
     µb.restoreBackupSettings.lastBackupFile = filename;
@@ -974,9 +949,9 @@ const backupUserData = async function() {
     const localData = await getLocalData();
 
     return { localData, userData };
-};
+}
 
-const restoreUserData = async function(request) {
+async function restoreUserData(request) {
     const userData = request.userData;
 
     // https://github.com/LiCybora/NanoDefenderFirefox/issues/196
@@ -1021,7 +996,7 @@ const restoreUserData = async function(request) {
     // Discard unknown setting or setting with default value.
     for ( const key in hiddenSettings ) {
         if (
-            µb.hiddenSettingsDefault.hasOwnProperty(key) === false ||
+            Object.hasOwn(µb.hiddenSettingsDefault, key) === false ||
             hiddenSettings[key] === µb.hiddenSettingsDefault[key]
         ) {
             delete hiddenSettings[key];
@@ -1049,17 +1024,20 @@ const restoreUserData = async function(request) {
         lastBackupFile: '',
         lastBackupTime: 0
     });
-    µb.saveUserFilters(userData.userFilters);
+    const userFilters = Array.isArray(userData.userFilters)
+        ? userData.userFilters.join('\n')
+        : userData.userFilters;
+    µb.saveUserFilters(userFilters);
     if ( Array.isArray(userData.selectedFilterLists) ) {
-         await µb.saveSelectedFilterLists(userData.selectedFilterLists);
+        await µb.saveSelectedFilterLists(userData.selectedFilterLists);
     }
 
     vAPI.app.restart();
-};
+}
 
 // Remove all stored data but keep global counts, people can become
 // quite attached to numbers
-const resetUserData = async function() {
+async function resetUserData() {
     await Promise.all([
         cacheStorage.clear(),
         vAPI.storage.clear(),
@@ -1068,12 +1046,12 @@ const resetUserData = async function() {
     await µb.saveLocalSettings();
 
     vAPI.app.restart();
-};
+}
 
 // Filter lists
-const prepListEntries = function(entries) {
+function prepListEntries(entries) {
     for ( const k in entries ) {
-        if ( entries.hasOwnProperty(k) === false ) { continue; }
+        if ( Object.hasOwn(entries, k) === false ) { continue; }
         const entry = entries[k];
         if ( typeof entry.supportURL === 'string' && entry.supportURL !== '' ) {
             entry.supportName = hostnameFromURI(entry.supportURL);
@@ -1083,9 +1061,9 @@ const prepListEntries = function(entries) {
             entry.supportName = domainFromHostname(hn);
         }
     }
-};
+}
 
-const getLists = async function(callback) {
+async function getLists() {
     const r = {
         autoUpdate: µb.userSettings.autoUpdate,
         available: null,
@@ -1094,7 +1072,7 @@ const getLists = async function(callback) {
         current: µb.availableFilterLists,
         ignoreGenericCosmeticFilters: µb.userSettings.ignoreGenericCosmeticFilters,
         isUpdating: io.isUpdating(),
-        netFilterCount: staticNetFilteringEngine.getFilterCount(),
+        netFilterCount: µb.staticNetFilteringEngine.getFilterCount(),
         parseCosmeticFilters: µb.userSettings.parseAllABPHideFilters,
         suspendUntilListsAreLoaded: µb.userSettings.suspendUntilListsAreLoaded,
         userFiltersPath: µb.userFiltersPath
@@ -1107,19 +1085,20 @@ const getLists = async function(callback) {
     prepListEntries(r.available);
     r.cache = metadata;
     prepListEntries(r.cache);
-    callback(r);
-};
+    return r;
+}
 
 // My filters
 
 // TODO: also return origin of embedded frames?
-const getOriginHints = function() {
+function getOriginHints() {
     const out = new Set();
     for ( const tabId of µb.pageStores.keys() ) {
         if ( tabId === -1 ) { continue; }
-        const tabContext = µb.tabContextManager.lookup(tabId);
-        if ( tabContext === null ) { continue; }
-        let { rootDomain, rootHostname } = tabContext;
+        const topURL = frameManager.getTopURL(tabId);
+        if ( Boolean(topURL) === false ) { continue; }
+        const rootHostname = hostnameFromURI(topURL);
+        const rootDomain = domainFromHostname(rootHostname);
         if ( rootDomain.endsWith('-scheme') ) { continue; }
         const isPunycode = rootHostname.includes('xn--');
         out.add(isPunycode ? punycode.toUnicode(rootDomain) : rootDomain);
@@ -1127,10 +1106,10 @@ const getOriginHints = function() {
         out.add(isPunycode ? punycode.toUnicode(rootHostname) : rootHostname);
     }
     return Array.from(out);
-};
+}
 
 // My rules
-const getRules = function() {
+function getRules() {
     return {
         permanentRules:
             permanentFirewall.toArray().concat(
@@ -1142,11 +1121,11 @@ const getRules = function() {
                 sessionSwitches.toArray(),
                 sessionURLFiltering.toArray()
             ),
-        pslSelfie: publicSuffixList.toSelfie(),
+        pslSelfie: publicSuffixList.toSelfie?.(),
     };
-};
+}
 
-const modifyRuleset = function(details) {
+function modifyRuleset(details) {
     let swRuleset, hnRuleset, urlRuleset;
     if ( details.permanent ) {
         swRuleset = permanentSwitches;
@@ -1191,44 +1170,10 @@ const modifyRuleset = function(details) {
             urlRuleset.changed = false;
         }
     }
-};
-
-// Shortcuts
-const getShortcuts = function(callback) {
-    if ( µb.canUseShortcuts === false ) {
-        return callback([]);
-    }
-
-    vAPI.commands.getAll(commands => {
-        let response = [];
-        for ( let command of commands ) {
-            let desc = command.description;
-            let match = /^__MSG_(.+?)__$/.exec(desc);
-            if ( match !== null ) {
-                desc = vAPI.i18n(match[1]);
-            }
-            if ( desc === '' ) { continue; }
-            command.description = desc;
-            response.push(command);
-        }
-        callback(response);
-    });
-};
-
-const setShortcut = function(details) {
-    if  ( µb.canUpdateShortcuts === false ) { return; }
-    if ( details.shortcut === undefined ) {
-        vAPI.commands.reset(details.name);
-        µb.commandShortcuts.delete(details.name);
-    } else {
-        vAPI.commands.update({ name: details.name, shortcut: details.shortcut });
-        µb.commandShortcuts.set(details.name, details.shortcut);
-    }
-    vAPI.storage.set({ commandShortcuts: Array.from(µb.commandShortcuts) });
-};
+}
 
 // Support
-const getSupportData = async function() {
+async function getSupportData() {
     const diffArrays = function(modified, original) {
         const modifiedSet = new Set(modified);
         const originalSet = new Set(original);
@@ -1270,12 +1215,32 @@ const getSupportData = async function() {
         filterset.push(line);
     }
 
+    const now = Date.now();
+
+    const formatDelayFromNow = list => {
+        const time = list.writeTime;
+        if ( typeof time !== 'number' || time === 0 ) { return 'never'; }
+        if ( (time || 0) === 0 ) { return '?'; }
+        const delayInSec = (now - time) / 1000;
+        const days = (delayInSec / 86400) | 0;
+        const hours = (delayInSec % 86400) / 3600 | 0;
+        const minutes = (delayInSec % 3600) / 60 | 0;
+        const parts = [];
+        if ( days > 0 ) { parts.push(`${days}d`); }
+        if ( hours > 0 ) { parts.push(`${hours}h`); }
+        if ( minutes > 0 ) { parts.push(`${minutes}m`); }
+        if ( parts.length === 0 ) { parts.push('now'); }
+        const out = parts.join('.');
+        if ( list.diffUpdated ) { return `${out} Δ`; }
+        return out;
+    };
+
     const lists = µb.availableFilterLists;
     let defaultListset = {};
     let addedListset = {};
     let removedListset = {};
     for ( const listKey in lists ) {
-        if ( lists.hasOwnProperty(listKey) === false ) { continue; }
+        if ( Object.hasOwn(lists, listKey) === false ) { continue; }
         const list = lists[listKey];
         if ( list.content !== 'filters' ) { continue; }
         const used = µb.selectedFilterLists.includes(listKey);
@@ -1284,20 +1249,7 @@ const getSupportData = async function() {
             if ( typeof list.entryCount === 'number' ) {
                 listDetails.push(`${list.entryCount}-${list.entryCount-list.entryUsedCount}`);
             }
-            if ( typeof list.writeTime !== 'number' || list.writeTime === 0 ) {
-                listDetails.push('never');
-            } else {
-                const delta = (Date.now() - list.writeTime) / 1000 | 0;
-                const days = (delta / 86400) | 0;
-                const hours = (delta % 86400) / 3600 | 0;
-                const minutes = (delta % 3600) / 60 | 0;
-                const parts = [];
-                if ( days > 0 ) { parts.push(`${days}d`); }
-                if ( hours > 0 ) { parts.push(`${hours}h`); }
-                if ( minutes > 0 ) { parts.push(`${minutes}m`); }
-                if ( parts.length === 0 ) { parts.push('now'); }
-                listDetails.push(parts.join('.'));
-            }
+            listDetails.push(formatDelayFromNow(list));
         }
         if ( list.isDefault || listKey === µb.userFiltersPath ) {
             if ( used ) {
@@ -1314,13 +1266,15 @@ const getSupportData = async function() {
     }
     if ( Object.keys(addedListset).length === 0 ) {
         addedListset = undefined;
-    } else if ( Object.keys(addedListset).length > 20 ) {
+    } else {
         const added = Object.keys(addedListset);
-        const truncated = added.slice(20);
+        const truncated = added.slice(12);
         for ( const key of truncated ) {
             delete addedListset[key];
         }
-        addedListset[`[${truncated.length} lists not shown]`] = '[too many]';
+        if ( truncated.length !== 0 ) {
+            addedListset[`[${truncated.length} lists not shown]`] = '[too many]';
+        }
     }
     if ( Object.keys(removedListset).length === 0 ) {
         removedListset = undefined;
@@ -1339,20 +1293,20 @@ const getSupportData = async function() {
         [`${vAPI.app.name}`]: `${vAPI.app.version}`,
         [`${browserFamily}`]: `${vAPI.webextFlavor.major}`,
         'filterset (summary)': {
-            network: staticNetFilteringEngine.getFilterCount(),
+            network: µb.staticNetFilteringEngine.getFilterCount(),
             cosmetic: cosmeticFilteringEngine.getFilterCount(),
             scriptlet: scriptletFilteringEngine.getFilterCount(),
             html: htmlFilteringEngine.getFilterCount(),
         },
-        'listset (total-discarded, last updated)': {
+        'listset (total-discarded, last-updated)': {
             removed: removedListset,
             added: addedListset,
             default: defaultListset,
         },
         'filterset (user)': filterset,
         trustedset: diffArrays(
-            µb.arrayFromWhitelist(µb.netWhitelist),
-            µb.netWhitelistDefault
+            µb.trustedSites.toLines(),
+            µb.defaultTrustedSiteDirectives
         ),
         switchRuleset: diffArrays(
             sessionSwitches.toArray(),
@@ -1366,108 +1320,101 @@ const getSupportData = async function() {
             sessionURLFiltering.toArray(),
             []
         ),
-        modifiedUserSettings,
-        modifiedHiddenSettings,
+        'userSettings': modifiedUserSettings,
+        'hiddenSettings': modifiedHiddenSettings,
         supportStats: µb.supportStats,
     };
-};
+}
 
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request) {
     switch ( request.what ) {
     case 'backupUserData':
-        return backupUserData().then(data => {
-            callback(data);
-        });
+        return backupUserData();
 
     case 'getLists':
-        return getLists(callback);
+        await µb.isReadyPromise;
+        return getLists();
 
     case 'getLocalData':
-        return getLocalData().then(localData => {
-            callback(localData);
-        });
-
-    case 'getShortcuts':
-        return getShortcuts(callback);
+        return getLocalData();
 
     case 'getSupportData': {
-        getSupportData().then(response => {
-            callback(response);
-        });
-        return;
+        return getSupportData();
     }
 
-    case 'readUserFilters':
-        return µb.loadUserFilters().then(result => {
-            callback(result);
-        });
+    case 'readUserFilters': {
+        const result = await µb.loadUserFilters();
+        result.enabled = µb.selectedFilterLists.includes(µb.userFiltersPath);
+        result.trusted = µb.isTrustedList(µb.userFiltersPath);
+        return result;
+    }
 
     case 'writeUserFilters':
-        return µb.saveUserFilters(request.content).then(result => {
-            callback(result);
-        });
+        if ( request.enabled ) {
+            µb.applyFilterListSelection({
+                toSelect: [ µb.userFiltersPath ],
+                merge: true,
+            });
+        } else {
+            µb.applyFilterListSelection({
+                toRemove: [ µb.userFiltersPath ],
+            });
+        }
+        µb.changeUserSettings('userFiltersTrusted', request.trusted || false);
+        return µb.saveUserFilters(request.content);
 
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
-
-    switch ( request.what ) {
     case 'dashboardConfig':
-        response = {
-            canUpdateShortcuts: µb.canUpdateShortcuts,
-            noDashboard: µb.noDashboard,
-        };
-        break;
+        return { noDashboard: µb.noDashboard };
 
-    case 'getAutoCompleteDetails':
-        response = {};
+    case 'getAutoCompleteDetails': {
+        const response = {};
         if ( (request.hintUpdateToken || 0) === 0 ) {
             response.redirectResources = redirectEngine.getResourceDetails();
-            response.preparseDirectiveTokens = µb.preparseDirectives.getTokens();
-            response.preparseDirectiveHints = µb.preparseDirectives.getHints();
-            response.expertMode = µb.hiddenSettings.filterAuthorMode;
+            response.preparseDirectiveEnv = vAPI.webextFlavor.env.slice();
+            response.preparseDirectiveHints = sfp.utils.preparser.getHints();
         }
         if ( request.hintUpdateToken !== µb.pageStoresToken ) {
             response.originHints = getOriginHints();
             response.hintUpdateToken = µb.pageStoresToken;
         }
-        break;
+        return response;
+    }
 
     case 'getRules':
-        response = getRules();
-        break;
+        return getRules();
 
     case 'modifyRuleset':
         // https://github.com/chrisaljoudi/uBlock/issues/772
         cosmeticFilteringEngine.removeFromSelectorCache('*');
         modifyRuleset(request);
-        response = getRules();
-        break;
+        return getRules();
 
-    case 'purgeAllCaches':
-        if ( request.hard ) {
-            io.remove(/./);
-        } else {
-            io.purge(/./, 'public_suffix_list.dat');
+    case 'supportUpdateNow': {
+        const { assetKeys } = request;
+        if ( assetKeys.length === 0 ) { return; }
+        for ( const assetKey of assetKeys ) {
+            io.purge(assetKey);
         }
+        µb.scheduleAssetUpdater({ now: true, fetchDelay: 100 });
         break;
+    }
 
-    case 'purgeCache':
-        io.purge(request.assetKey);
-        io.remove('compiled/' + request.assetKey);
+    case 'listsUpdateNow': {
+        const { assetKeys, preferOrigin = false } = request;
+        if ( assetKeys.length === 0 ) { return; }
+        for ( const assetKey of assetKeys ) {
+            io.purge(assetKey);
+        }
+        µb.scheduleAssetUpdater({ now: true, fetchDelay: 100, auto: preferOrigin !== true });
         break;
+    }
 
     case 'readHiddenSettings':
-        response = {
+        return {
             'default': µb.hiddenSettingsDefault,
             'admin': µb.hiddenSettingsAdmin,
             'current': µb.hiddenSettings,
         };
-        break;
 
     case 'restoreUserData':
         restoreUserData(request);
@@ -1477,8 +1424,8 @@ const onMessage = function(request, sender, callback) {
         resetUserData();
         break;
 
-    case 'setShortcut':
-        setShortcut(request);
+    case 'updateNow':
+        µb.scheduleAssetUpdater({ now: true, fetchDelay: 100, auto: true });
         break;
 
     case 'writeHiddenSettings':
@@ -1488,12 +1435,9 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'dashboard',
+vAPI.messaging.listen({ name: 'dashboard',
     listener: onMessage,
     privileged: true,
 });
@@ -1514,27 +1458,23 @@ vAPI.messaging.listen({
 const extensionOriginURL = vAPI.getURL('');
 const documentBlockedURL = vAPI.getURL('document-blocked.html');
 
-const getLoggerData = async function(details, activeTabId, callback) {
+async function getLoggerData(details, activeTabId) {
     const response = {
         activeTabId,
         colorBlind: µb.userSettings.colorBlindFriendly,
         entries: logger.readAll(details.ownerId),
-        filterAuthorMode: µb.hiddenSettings.filterAuthorMode,
         tabIdsToken: µb.pageStoresToken,
         tooltips: µb.userSettings.tooltipsDisabled === false
     };
     if ( µb.pageStoresToken !== details.tabIdsToken ) {
-        const tabIds = new Map();
+        response.tabIds = [];
         for ( const [ tabId, pageStore ] of µb.pageStores ) {
-            const { rawURL } = pageStore;
-            if (
-                rawURL.startsWith(extensionOriginURL) === false ||
-                rawURL.startsWith(documentBlockedURL)
-            ) {
-                tabIds.set(tabId, pageStore.title);
+            const { rawURL, title } = pageStore;
+            if ( rawURL.startsWith(extensionOriginURL) ) {
+                if ( rawURL.startsWith(documentBlockedURL) === false ) { continue; }
             }
+            response.tabIds.push([ tabId, title ]);
         }
-        response.tabIds = Array.from(tabIds);
     }
     if ( activeTabId ) {
         const pageStore = µb.pageStoreFromTabId(activeTabId);
@@ -1562,10 +1502,10 @@ const getLoggerData = async function(details, activeTabId, callback) {
             }));
         }
     }
-    callback(response);
-};
+    return response;
+}
 
-const getURLFilteringData = function(details) {
+function getURLFilteringData(details) {
     const colors = {};
     const response = {
         dirty: false,
@@ -1587,77 +1527,43 @@ const getURLFilteringData = function(details) {
         }
         if ( response.dirty ) { continue; }
         puf.evaluateZ(context, url, type);
-        response.dirty = colorEntry.own !== (
+        const pown = (
             puf.r !== 0 &&
             puf.context === context &&
             puf.url === url &&
             puf.type === type
         );
+        response.dirty = colorEntry.own !== pown || colorEntry.r !== puf.r;
     }
     return response;
-};
+}
 
-const compileTemporaryException = function(filter) {
-    const parser = new StaticFilteringParser();
-    parser.analyze(filter);
-    if ( parser.shouldDiscard() ) { return; }
-    return staticExtFilteringEngine.compileTemporary(parser);
-};
-
-const toggleTemporaryException = function(details) {
-    const result = compileTemporaryException(details.filter);
-    if ( result === undefined ) { return false; }
-    const { session, selector } = result;
-    if ( session.has(1, selector) ) {
-        session.remove(1, selector);
-        return false;
-    }
-    session.add(1, selector);
-    return true;
-};
-
-const hasTemporaryException = function(details) {
-    const result = compileTemporaryException(details.filter);
-    if ( result === undefined ) { return false; }
-    const { session, selector } = result;
-    return session && session.has(1, selector);
-};
-
-const onMessage = function(request, sender, callback) {
-    // Async
+async function onMessage(request) {
     switch ( request.what ) {
-    case 'readAll':
-        if (
-            logger.ownerId !== undefined &&
-            logger.ownerId !== request.ownerId
-        ) {
-            return callback({ unavailable: true });
+    case 'readAll': {
+        if ( logger.ownerId !== undefined && logger.ownerId !== request.ownerId ) {
+            return { unavailable: true };
         }
-        vAPI.tabs.getCurrent().then(tab => {
-            getLoggerData(request, tab && tab.id, callback);
-        });
-        return;
-
-    default:
-        break;
+        const tab = await vAPI.tabs.getCurrent();
+        return getLoggerData(request, tab && tab.id);
     }
 
-    // Sync
-    let response;
+    case 'toggleInMemoryFilter':
+        return µb.hasInMemoryFilter(request.filter)
+            ? µb.removeInMemoryFilter(request.filter)
+            : µb.addInMemoryFilter(request.filter);
 
-    switch ( request.what ) {
-    case 'hasTemporaryException':
-        response = hasTemporaryException(request);
-        break;
+    case 'hasInMemoryFilter':
+        return µb.hasInMemoryFilter(request.filter);
 
     case 'releaseView':
-        if ( request.ownerId === logger.ownerId ) {
-            logger.ownerId = undefined;
-        }
+        if ( request.ownerId !== logger.ownerId ) { break; }
+        logger.ownerId = undefined;
+        µb.clearInMemoryFilters();
         break;
 
-    case 'saveURLFilteringRules':
-        response = permanentURLFiltering.copyRules(
+    case 'saveURLFilteringRules': {
+        const response = permanentURLFiltering.copyRules(
             sessionURLFiltering,
             request.context,
             request.urls,
@@ -1666,31 +1572,60 @@ const onMessage = function(request, sender, callback) {
         if ( response ) {
             µb.savePermanentURLFilteringRules();
         }
-        break;
+        return response;
+    }
 
     case 'setURLFilteringRule':
         µb.toggleURLFilteringRule(request);
         break;
 
     case 'getURLFilteringData':
-        response = getURLFilteringData(request);
-        break;
-
-    case 'toggleTemporaryException':
-        response = toggleTemporaryException(request);
-        break;
+        return getURLFilteringData(request);
 
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'loggerUI',
+vAPI.messaging.listen({ name: 'loggerUI',
     listener: onMessage,
     privileged: true,
+});
+
+// <<<<< end of local scope
+}
+
+/******************************************************************************/
+/******************************************************************************/
+
+// Channel:
+//      domInspectorContent
+//      unprivileged
+
+{
+// >>>>> start of local scope
+
+async function onMessage(request, sender) {
+    switch ( request.what ) {
+    case 'getInspectorArgs': {
+        const bc = new globalThis.BroadcastChannel('contentInspectorChannel');
+        bc.postMessage({
+            what: 'contentInspectorChannel',
+            tabId: sender.tabId ?? 0,
+            frameId: sender.frameId ?? 0,
+        });
+        return {
+            url: `${vAPI.net.getWarURL('dom-inspector.html')}`,
+        };
+    }
+    default:
+        return vAPI.messaging.UNHANDLED;
+    }
+}
+
+vAPI.messaging.listen({ name: 'domInspectorContent',
+    listener: onMessage,
+    rivileged: false,
 });
 
 // <<<<< end of local scope
@@ -1706,17 +1641,8 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const onMessage = function(request, sender, callback) {
-    const tabId = sender.tabId || 0;
-
-    // Async
-    switch ( request.what ) {
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
+async function onMessage(request, sender) {
+    const tabId = sender.tabId ?? 0;
 
     switch ( request.what ) {
     case 'closeThisTab':
@@ -1730,12 +1656,108 @@ const onMessage = function(request, sender, callback) {
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
+vAPI.messaging.listen({ name: 'documentBlocked',
+    listener: onMessage,
+    privileged: true,
+});
 
-vAPI.messaging.listen({
-    name: 'documentBlocked',
+// <<<<< end of local scope
+}
+
+/******************************************************************************/
+/******************************************************************************/
+
+// Channel:
+//      devTools
+//      privileged
+
+{
+// >>>>> start of local scope
+
+async function onMessage(request) {
+    switch ( request.what ) {
+    case 'purgeAllCaches': {
+        const bytesInUseBefore = await µb.getBytesInUse();
+        await io.remove(/./);
+        const bytesInUseAfter = await µb.getBytesInUse();
+        return [
+            `Storage used before: ${µb.formatCount(bytesInUseBefore)}B`,
+            `Storage used after: ${µb.formatCount(bytesInUseAfter)}B`,
+        ].join('\n');
+    }
+
+    case 'snfeBenchmark': {
+        const module = await import('/js/benchmarks.js');
+        return module.benchmarkStaticNetFiltering({ redirectEngine });
+    }
+
+    case 'snfeOutcome': {
+        const module = await import('/js/benchmarks.js');
+        return module.benchmarkStaticNetFilteringOutcome();
+    }
+
+    case 'cfeBenchmark': {
+        const module = await import('/js/benchmarks.js');
+        return module.benchmarkCosmeticFiltering();
+    }
+
+    case 'sfeBenchmark': {
+        const module = await import('/js/benchmarks.js');
+        return module.benchmarkScriptletFiltering();
+    }
+
+    case 'snfeToDNR': {
+        const listPromises = [];
+        const listNames = [];
+        for ( const assetKey of µb.selectedFilterLists ) {
+            listPromises.push(
+                io.get(assetKey, { dontCache: true }).then(details => {
+                    listNames.push(assetKey);
+                    return {
+                        name: assetKey,
+                        text: details.content,
+                        trustedSource: assetKey.startsWith('ublock-') ||
+                            assetKey === µb.userFiltersPath &&
+                                µb.userSettings.userFiltersTrusted,
+                    };
+                })
+            );
+        }
+        const options = {
+            extensionPaths: redirectEngine.getResourceDetails().filter(e =>
+                typeof e[1].extensionPath === 'string' && e[1].extensionPath !== ''
+            ).map(e =>
+                [ e[0], e[1].extensionPath ]
+            ),
+            env: vAPI.webextFlavor.env,
+        };
+        const module = await import('./static-dnr-filtering.js');
+        const t0 = Date.now();
+        const dnrdata = await module.dnrRulesetFromRawLists(listPromises, options);
+        dnrdata.listNames = listNames;
+        dnrdata.runtime = Date.now() - t0;
+        return s14e.serialize(dnrdata);
+    }
+
+    case 'snfeDump':
+        return µb.staticNetFilteringEngine.dump();
+
+    case 'snfeQuery':
+        return µb.staticNetFilteringEngine.test(
+            Object.assign({ redirectEngine }, request.query)
+        );
+
+    case 'cfeDump':
+        return cosmeticFilteringEngine.dump();
+
+    default:
+        return vAPI.messaging.UNHANDLED;
+    }
+}
+
+vAPI.messaging.listen({ name: 'devTools',
     listener: onMessage,
     privileged: true,
 });
@@ -1753,7 +1775,7 @@ vAPI.messaging.listen({
 {
 // >>>>> start of local scope
 
-const logCosmeticFilters = function(tabId, details) {
+function logCosmeticFilters(tabId, details) {
     if ( logger.enabled === false ) { return; }
 
     const filter = { source: 'cosmetic', raw: '' };
@@ -1768,15 +1790,11 @@ const logCosmeticFilters = function(tabId, details) {
         filter.raw = selector;
         fctxt.toLogger();
     }
-};
+}
 
-const logCSPViolations = function(pageStore, request) {
-    if ( logger.enabled === false || pageStore === null ) {
-        return false;
-    }
-    if ( request.violations.length === 0 ) {
-        return true;
-    }
+function logCSPViolations(pageStore, request) {
+    if ( pageStore === null ) { return false; }
+    if ( request.violations.length === 0 ) { return false; }
 
     const fctxt = µb.filteringContext.duplicate();
     fctxt.fromTabId(pageStore.tabId)
@@ -1789,7 +1807,7 @@ const logCSPViolations = function(pageStore, request) {
         cspData = new Map();
 
         const staticDirectives =
-            staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'csp');
+            µb.staticNetFilteringEngine.matchAndFetchModifiers(fctxt, 'csp');
         if ( staticDirectives !== undefined ) {
             for ( const directive of staticDirectives ) {
                 if ( directive.result !== 1 ) { continue; }
@@ -1805,8 +1823,9 @@ const logCSPViolations = function(pageStore, request) {
 
         fctxt.type = 'script';
         fctxt.filter = undefined;
-        if ( pageStore.filterScripting(fctxt, true) === 1 ) {
-            cspData.set(µb.cspNoScripting, fctxt.filter);
+        if ( pageStore.filterScripting(fctxt, false) === 1 ) {
+            cspData.set(µb.hiddenSettings.noScriptingCSP, fctxt.filter);
+            pageStore.journalAddRequest(fctxt, 1);
         }
     
         fctxt.type = 'inline-font';
@@ -1842,7 +1861,7 @@ const logCSPViolations = function(pageStore, request) {
     }
 
     return true;
-};
+}
 
 logCSPViolations.policyDirectiveToTypeMap = new Map([
     [ 'img-src', 'image' ],
@@ -1859,18 +1878,9 @@ logCSPViolations.policyDirectiveToTypeMap = new Map([
     [ 'style-src-elem', 'stylesheet' ],
 ]);
 
-const onMessage = function(request, sender, callback) {
-    const tabId = sender.tabId || 0;
+async function onMessage(request, sender) {
+    const tabId = sender.tabId ?? 0;
     const pageStore = µb.pageStoreFromTabId(tabId);
-
-    // Async
-    switch ( request.what ) {
-    default:
-        break;
-    }
-
-    // Sync
-    let response;
 
     switch ( request.what ) {
     case 'inlinescriptFound':
@@ -1891,16 +1901,14 @@ const onMessage = function(request, sender, callback) {
         break;
 
     case 'securityPolicyViolation':
-        response = logCSPViolations(pageStore, request);
-        break;
+        return logCSPViolations(pageStore, request);
 
     case 'temporarilyAllowLargeMediaElement':
-        if ( pageStore !== null ) {
-            pageStore.allowLargeMediaElementsUntil = Date.now() + 5000;
-        }
+        if ( pageStore === null ) { break; }
+        pageStore.allowLargeMediaElementsUntil = Date.now() + 5000;
         break;
 
-    case 'subscribeTo':
+    case 'subscribeTo': {
         // https://github.com/uBlockOrigin/uBlock-issues/issues/1797
         if ( /^(file|https?):\/\//.test(request.location) === false ) { break; }
         const url = encodeURIComponent(request.location);
@@ -1913,16 +1921,30 @@ const onMessage = function(request, sender, callback) {
             select: true,
         });
         break;
-
+    }
+    case 'updateLists': {
+        const listkeys = request.listkeys.split(',').filter(s => s !== '');
+        if ( listkeys.length === 0 ) { return; }
+        if ( listkeys.includes('all') ) {
+            io.purge(/./, 'public_suffix_list.dat');
+        } else {
+            for ( const listkey of listkeys ) {
+                io.purge(listkey);
+            }
+        }
+        µb.openNewTab({
+            url: 'dashboard.html#3p-filters.html',
+            select: true,
+        });
+        µb.scheduleAssetUpdater({ now: true, fetchDelay: 100, auto: request.auto });
+        break;
+    }
     default:
         return vAPI.messaging.UNHANDLED;
     }
+}
 
-    callback(response);
-};
-
-vAPI.messaging.listen({
-    name: 'scriptlets',
+vAPI.messaging.listen({ name: 'scriptlets',
     listener: onMessage,
 });
 

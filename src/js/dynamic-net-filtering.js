@@ -1,6 +1,6 @@
 /*******************************************************************************
 
-    uBlock Origin - a browser extension to block requests.
+    uBlock Origin - a comprehensive, efficient content blocker
     Copyright (C) 2014-2018 Raymond Hill
 
     This program is free software: you can redistribute it and/or modify
@@ -19,24 +19,18 @@
     Home: https://github.com/gorhill/uBlock
 */
 
-'use strict';
-
-/******************************************************************************/
-
-import punycode from '../lib/punycode.js';
-
-import { LineIterator } from './text-utils.js';
-
 import {
     decomposeHostname,
     domainFromHostname,
 } from './uri-utils.js';
+import { LineIterator } from './text-utils.js';
+import punycode from '../lib/punycode.js';
 
 /******************************************************************************/
 
 // Object.create(null) is used below to eliminate worries about unexpected
 // property names in prototype chain -- and this way we don't have to use
-// hasOwnProperty() to avoid this.
+// Object.hasOwn() to avoid this.
 
 const supportedDynamicTypes = Object.create(null);
 Object.assign(supportedDynamicTypes, {
@@ -73,7 +67,7 @@ const intToActionMap = new Map([
 ]);
 
 // For performance purpose, as simple tests as possible
-const reBadHostname = /[^0-9a-z_.\[\]:%-]/;
+const reBadHostname = /[^0-9a-z_.[\]:%-]/;
 const reNotASCII = /[^\x20-\x7F]/;
 const decomposedSource = [];
 const decomposedDestination = [];
@@ -292,14 +286,13 @@ class DynamicHostRuleFiltering {
         this.y = '*';
 
         // Specific party
-        // TODO: equate `object` as `sub_frame`
         if ( thirdParty ) {
             // 3rd-party, specific type
             if ( type === 'script' ) {
                 if ( this.evaluateCellZ(srcHostname, '*', '3p-script') !== 0 ) {
                     return this.r;
                 }
-            } else if ( type === 'sub_frame' ) {
+            } else if ( type === 'sub_frame' || type === 'object' ) {
                 if ( this.evaluateCellZ(srcHostname, '*', '3p-frame') !== 0 ) {
                     return this.r;
                 }
@@ -319,6 +312,11 @@ class DynamicHostRuleFiltering {
         if ( supportedDynamicTypes[type] !== undefined ) {
             if ( this.evaluateCellZ(srcHostname, '*', type) !== 0 ) {
                 return this.r;
+            }
+            if ( type.startsWith('3p-') ) {
+                if ( this.evaluateCellZ(srcHostname, '*', '3p') !== 0 ) {
+                    return this.r;
+                }
             }
         }
 
@@ -458,6 +456,21 @@ class DynamicHostRuleFiltering {
             return true;
         }
         return false;
+    }
+
+    export1stPartyRules() {
+        const out = [];
+        const bitoffset = typeBitOffsets['*'];
+        for ( const [ srcdes, bits ] of this.rules ) {
+            const value = (bits >>> bitoffset) & 0b11;
+            if ( value !== 0b10 ) { continue; }
+            const match = /^(\S+) (\S+)/.exec(srcdes);
+            if ( match === null ) { continue; }
+            const [ , src, des ] = match;
+            if ( src === '*' || src !== des ) { continue; }
+            out.push(src);
+        }
+        return out;
     }
 
     toSelfie() {

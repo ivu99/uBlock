@@ -12,7 +12,7 @@ rm -rf $DES
 mkdir -p $DES
 
 echo "*** uBlock0.thunderbird: copying common files"
-bash ./tools/copy-common-files.sh  $DES
+bash ./tools/copy-common-files.sh $DES
 
 echo "*** uBlock0.firefox: Copying firefox-specific files"
 cp platform/firefox/*.js $DES/js/
@@ -27,7 +27,7 @@ cp -R $DES/_locales/nb             $DES/_locales/no
 rm $DES/img/icon_128.png
 
 echo "*** uBlock0.thunderbird: Generating meta..."
-python tools/make-firefox-meta.py $DES/
+python3 tools/make-firefox-meta.py $DES/
 
 if [ "$1" = all ]; then
     echo "*** uBlock0.thunderbird: Creating package..."

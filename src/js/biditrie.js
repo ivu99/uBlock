@@ -1,6 +1,6 @@
 /*******************************************************************************
 
-    uBlock Origin - a browser extension to block requests.
+    uBlock Origin - a comprehensive, efficient content blocker
     Copyright (C) 2019-present Raymond Hill
 
     This program is free software: you can redistribute it and/or modify
@@ -19,22 +19,21 @@
     Home: https://github.com/gorhill/uBlock
 */
 
-/* globals WebAssembly, vAPI */
-
-'use strict';
-
 /*******************************************************************************
 
   A BidiTrieContainer is mostly a large buffer in which distinct but related
   tries are stored. The memory layout of the buffer is as follow:
 
-      0-2047: haystack section
-   2048-2051: number of significant characters in the haystack
-   2052-2055: offset to start of trie data section (=> trie0)
-   2056-2059: offset to end of trie data section (=> trie1)
-   2060-2063: offset to start of character data section  (=> char0)
-   2064-2067: offset to end of character data section (=> char1)
-        2068: start of trie data section
+      0-8192: haystack section
+   8192-8195: number of significant characters in the haystack
+   8196-8199: offset to start of trie data section (=> trie0)
+   8200-8203: offset to end of trie data section (=> trie1)
+   8204-8207: offset to start of character data section  (=> char0)
+   8208-8211: offset to end of character data section (=> char1)
+   8212-8215: offset to left index result (=> result_l)
+   8216-8219: offset to right index result (=> result_r)
+   8220-8223: offset to extra unit result (=> result_iu)
+        8224: start of trie data section
 
                   +--------------+
   Normal cell:    | And          |  If "Segment info" matches:
@@ -97,18 +96,22 @@
 
 */
 
+const VERSION = 3;
 const PAGE_SIZE = 65536*2;
 const HAYSTACK_START = 0;
-const HAYSTACK_SIZE = 2048;                         //   i32 /   i8
-const HAYSTACK_SIZE_SLOT = HAYSTACK_SIZE >>> 2;     //   512 / 2048
-const TRIE0_SLOT     = HAYSTACK_SIZE_SLOT + 1;      //   513 / 2052
-const TRIE1_SLOT     = HAYSTACK_SIZE_SLOT + 2;      //   514 / 2056
-const CHAR0_SLOT     = HAYSTACK_SIZE_SLOT + 3;      //   515 / 2060
-const CHAR1_SLOT     = HAYSTACK_SIZE_SLOT + 4;      //   516 / 2064
-const RESULT_L_SLOT  = HAYSTACK_SIZE_SLOT + 5;      //   517 / 2068
-const RESULT_R_SLOT  = HAYSTACK_SIZE_SLOT + 6;      //   518 / 2072
-const RESULT_IU_SLOT = HAYSTACK_SIZE_SLOT + 7;      //   519 / 2076
-const TRIE0_START    = HAYSTACK_SIZE_SLOT + 8 << 2; //         2080
+const HAYSTACK_U8_SIZE = 8192;
+const HAYSTACK_U32_SIZE = HAYSTACK_U8_SIZE >>> 2;
+//                                                   i32 /   i8
+const HAYSTACK_SIZE_SLOT = HAYSTACK_U32_SIZE;   //  2048 / 8192
+const TRIE0_SLOT     =  HAYSTACK_SIZE_SLOT + 1; //  2049 / 8196
+const TRIE1_SLOT      = HAYSTACK_SIZE_SLOT + 2; //  2050 / 8200
+const CHAR0_SLOT      = HAYSTACK_SIZE_SLOT + 3; //  2051 / 8204
+const CHAR1_SLOT      = HAYSTACK_SIZE_SLOT + 4; //  2052 / 8208
+const RESULT_L_SLOT   = HAYSTACK_SIZE_SLOT + 5; //  2053 / 8212
+const RESULT_R_SLOT   = HAYSTACK_SIZE_SLOT + 6; //  2054 / 8216
+const RESULT_IU_SLOT  = HAYSTACK_SIZE_SLOT + 7; //  2055 / 8220
+const TRIE0_U32_START = HAYSTACK_SIZE_SLOT + 8; //  2056 /
+const TRIE0_U8_START  = TRIE0_U32_START << 2;   //       / 8224
 
 const CELL_BYTE_LENGTH = 12;
 const MIN_FREE_CELL_BYTE_LENGTH = CELL_BYTE_LENGTH * 8;
@@ -123,26 +126,32 @@ const BCELL_EXTRA_MAX = 0x00FFFFFF;
 
 const toSegmentInfo = (aL, l, r) => ((r - l) << 24) | (aL + l);
 const roundToPageSize = v => (v + PAGE_SIZE-1) & ~(PAGE_SIZE-1);
+const getChecksumAsync = async buf32 => {
+    const hashbuf = await self.crypto.subtle.digest('SHA-1', buf32);
+    const uint32s = new Uint32Array(hashbuf);
+    return uint32s[0];
+};
 
-
-class BidiTrieContainer {
+export class BidiTrieContainer {
 
     constructor(extraHandler) {
         const len = PAGE_SIZE * 4;
         this.buf8 = new Uint8Array(len);
         this.buf32 = new Uint32Array(this.buf8.buffer);
-        this.buf32[TRIE0_SLOT] = TRIE0_START;
+        this.buf32[TRIE0_SLOT] = TRIE0_U8_START;
         this.buf32[TRIE1_SLOT] = this.buf32[TRIE0_SLOT];
         this.buf32[CHAR0_SLOT] = len >>> 1;
         this.buf32[CHAR1_SLOT] = this.buf32[CHAR0_SLOT];
         this.haystack = this.buf8.subarray(
             HAYSTACK_START,
-            HAYSTACK_START + HAYSTACK_SIZE
+            HAYSTACK_START + HAYSTACK_U8_SIZE
         );
         this.extraHandler = extraHandler;
+        // Boundary cells can only store 24-bit extra values, so they store an
+        // index into this array instead of the values themselves. 0 and 1 have
+        // a special meaning and are stored as is.
+        this.extras = [ 0, 1 ];
         this.textDecoder = null;
-        this.wasmMemory = null;
-
         this.lastStored = '';
         this.lastStoredLen = this.lastStoredIndex = 0;
     }
@@ -151,28 +160,25 @@ class BidiTrieContainer {
     // Public methods
     //--------------------------------------------------------------------------
 
-    get haystackLen() {
+    async init() {
+    }
+
+    getHaystackLen() {
         return this.buf32[HAYSTACK_SIZE_SLOT];
     }
 
-    set haystackLen(v) {
+    setHaystackLen(v) {
+        if ( v > HAYSTACK_U8_SIZE ) {
+            v = HAYSTACK_U8_SIZE;
+        }
         this.buf32[HAYSTACK_SIZE_SLOT] = v;
+        return v;
     }
 
-    reset(details) {
-        if (
-            details instanceof Object &&
-            typeof details.byteLength === 'number' &&
-            typeof details.char0 === 'number'
-        ) {
-            if ( details.byteLength > this.buf8.byteLength ) {
-                this.reallocateBuf(details.byteLength);
-            }
-            this.buf32[CHAR0_SLOT] = details.char0;
-        }
+    reset() {
         this.buf32[TRIE1_SLOT] = this.buf32[TRIE0_SLOT];
         this.buf32[CHAR1_SLOT] = this.buf32[CHAR0_SLOT];
-
+        this.extras.length = 2;
         this.lastStored = '';
         this.lastStoredLen = this.lastStoredIndex = 0;
     }
@@ -286,7 +292,7 @@ class BidiTrieContainer {
     matchesExtra(l, r, ix) {
         let iu = 0;
         if ( ix !== 1 ) {
-            iu = this.extraHandler(l, r, ix);
+            iu = this.extraHandler(l, r, this.extras[ix]);
             if ( iu === 0 ) { return 0; }
         } else {
             iu = -1;
@@ -559,51 +565,48 @@ class BidiTrieContainer {
     }
 
     getExtra(iboundary) {
-        return this.buf32[iboundary+BCELL_EXTRA];
+        return this.extras[this.buf32[iboundary+BCELL_EXTRA]];
     }
 
     setExtra(iboundary, v) {
-        this.buf32[iboundary+BCELL_EXTRA] = v;
-    }
-
-    optimize(shrink = false) {
-        if ( shrink ) {
-            this.shrinkBuf();
+        if ( v <= 1 ) {
+            this.buf32[iboundary+BCELL_EXTRA] = v;
+            return;
         }
-        return {
-            byteLength: this.buf8.byteLength,
-            char0: this.buf32[CHAR0_SLOT],
-        };
-    }
-
-    serialize(encoder) {
-        if ( encoder instanceof Object ) {
-            return encoder.encode(
-                this.buf32.buffer,
-                this.buf32[CHAR1_SLOT]
-            );
+        const ix = this.buf32[iboundary+BCELL_EXTRA];
+        if ( ix > 1 ) {
+            this.extras[ix] = v;
+            return;
         }
-        return Array.from(
-            new Uint32Array(
-                this.buf32.buffer,
-                0,
-                this.buf32[CHAR1_SLOT] + 3 >>> 2
-            )
-        );
+        this.buf32[iboundary+BCELL_EXTRA] = this.extras.length;
+        this.extras.push(v);
     }
 
-    unserialize(selfie, decoder) {
-        const shouldDecode = typeof selfie === 'string';
-        let byteLength = shouldDecode
-            ? decoder.decodeSize(selfie)
-            : selfie.length << 2;
+    optimize() {
+        this.shrinkBuf();
+    }
+
+    async toSelfie() {
+        const buf32 = this.buf32.subarray(0, this.buf32[CHAR1_SLOT] + 3 >>> 2);
+        buf32.fill(0, 0, HAYSTACK_U32_SIZE);
+        const checksum = await getChecksumAsync(buf32.subarray(TRIE0_U32_START));
+        return { version: VERSION, buf32, extras: this.extras.slice(), checksum };
+    }
+
+    async fromSelfie(selfie) {
+        if ( typeof selfie !== 'object' || selfie === null ) { return false; }
+        if ( selfie.version !== VERSION ) { return false; }
+        if ( selfie.buf32 instanceof Uint32Array === false ) { return false; }
+        if ( Array.isArray(selfie.extras) === false ) { return false; }
+        const byteLength = selfie.buf32.length << 2;
         if ( byteLength === 0 ) { return false; }
+        const checksum = await getChecksumAsync(selfie.buf32.subarray(TRIE0_U32_START));
+        if ( selfie.checksum !== checksum ) { return false; }
         this.reallocateBuf(byteLength);
-        if ( shouldDecode ) {
-            decoder.decode(selfie, this.buf8.buffer);
-        } else {
-            this.buf32.set(selfie);
-        }
+        this.buf32.set(selfie.buf32);
+        this.extras = selfie.extras;
+        this.lastStored = '';
+        this.lastStoredLen = this.lastStoredIndex = 0;
         return true;
     }
 
@@ -715,87 +718,68 @@ class BidiTrieContainer {
                         this.done = true;
                         return this;
                     }
-                    this.charPtr = this.forks.pop();
+                    this.pattern = this.forks.pop();
+                    this.dir = this.forks.pop();
                     this.icell = this.forks.pop();
                 }
+                const buf32 = this.container.buf32;
+                const buf8 = this.container.buf8;
                 for (;;) {
-                    const idown = this.container.buf32[this.icell+CELL_OR];
-                    if ( idown !== 0 ) {
-                        this.forks.push(idown, this.charPtr);
+                    const ialt = buf32[this.icell+CELL_OR];
+                    const v = buf32[this.icell+SEGMENT_INFO];
+                    const offset = v & 0x00FFFFFF;
+                    let i0 = buf32[CHAR0_SLOT] + offset;
+                    const len = v >>> 24;
+                    for ( let i = 0; i < len; i++ ) {
+                        this.charBuf[i] = buf8[i0+i];
                     }
-                    const v = this.container.buf32[this.icell+SEGMENT_INFO];
-                    let i0 = this.container.buf32[CHAR0_SLOT] + (v & 0x00FFFFFF);
-                    const i1 = i0 + (v >>> 24);
-                    while ( i0 < i1 ) {
-                        this.charBuf[this.charPtr] = this.container.buf8[i0];
-                        this.charPtr += 1;
-                        i0 += 1;
+                    if ( len !== 0 && ialt !== 0 ) {
+                        this.forks.push(ialt, this.dir, this.pattern);
                     }
-                    this.icell = this.container.buf32[this.icell+CELL_AND];
-                    if ( this.icell === 0 ) {
-                        return this.toPattern();
+                    const inext = buf32[this.icell+CELL_AND];
+                    if ( len !== 0 ) {
+                        const s = this.textDecoder.decode(
+                            new Uint8Array(this.charBuf.buffer, 0, len)
+                        );
+                        if ( this.dir > 0 ) {
+                            this.pattern += s;
+                        } else if ( this.dir < 0 ) {
+                            this.pattern = s + this.pattern;
+                        }
                     }
-                    if ( this.container.buf32[this.icell+SEGMENT_INFO] === 0 ) {
-                        this.icell = this.container.buf32[this.icell+CELL_AND];
-                        return this.toPattern();
+                    this.icell = inext;
+                    if ( len !== 0 ) { continue; }
+                    // boundary cell
+                    if ( ialt !== 0 ) {
+                        if ( inext === 0 ) {
+                            this.icell = ialt;
+                            this.dir = -1;
+                        } else {
+                            this.forks.push(ialt, -1, this.pattern);
+                        }
+                    }
+                    if ( offset !== 0 ) {
+                        this.value = { pattern: this.pattern, iextra: this.container.extras[offset] };
+                        return this;
                     }
                 }
-            },
-            toPattern() {
-                this.value = this.textDecoder.decode(
-                    new Uint8Array(this.charBuf.buffer, 0, this.charPtr)
-                );
-                return this;
             },
             container: this,
             icell: iroot,
             charBuf: new Uint8Array(256),
-            charPtr: 0,
+            pattern: '',
+            dir: 1,
             forks: [],
             textDecoder: new TextDecoder(),
             [Symbol.iterator]() { return this; },
         };
     }
 
-    async enableWASM(wasmModuleFetcher, path) {
-        if ( typeof WebAssembly !== 'object' ) { return false; }
-        if ( this.wasmMemory instanceof WebAssembly.Memory ) { return true; }
-        const module = await getWasmModule(wasmModuleFetcher, path);
-        if ( module instanceof WebAssembly.Module === false ) { return false; }
-        const memory = new WebAssembly.Memory({
-            initial: roundToPageSize(this.buf8.length) >>> 16
-        });
-        const instance = await WebAssembly.instantiate(module, {
-            imports: { memory, extraHandler: this.extraHandler }
-        });
-        if ( instance instanceof WebAssembly.Instance === false ) {
-            return false;
-        }
-        this.wasmMemory = memory;
-        const curPageCount = memory.buffer.byteLength >>> 16;
-        const newPageCount = roundToPageSize(this.buf8.byteLength) >>> 16;
-        if ( newPageCount > curPageCount ) {
-            memory.grow(newPageCount - curPageCount);
-        }
-        const buf8 = new Uint8Array(memory.buffer);
-        buf8.set(this.buf8);
-        this.buf8 = buf8;
-        this.buf32 = new Uint32Array(this.buf8.buffer);
-        this.haystack = this.buf8.subarray(
-            HAYSTACK_START,
-            HAYSTACK_START + HAYSTACK_SIZE
-        );
-        this.matches = instance.exports.matches;
-        this.startsWith = instance.exports.startsWith;
-        this.indexOf = instance.exports.indexOf;
-        this.lastIndexOf = instance.exports.lastIndexOf;
-        return true;
-    }
-
     dumpInfo() {
         return [
             `Buffer size (Uint8Array): ${this.buf32[CHAR1_SLOT].toLocaleString('en')}`,
-            `WASM: ${this.wasmMemory === null ? 'disabled' : 'enabled'}`,
+            `  Char segment size: ${(this.buf32[CHAR1_SLOT]-this.buf32[CHAR0_SLOT]).toLocaleString('en')}`,
+            `  Extras size: ${(this.extras.length).toLocaleString('en')}`,
         ].join('\n');
     }
 
@@ -866,67 +850,21 @@ class BidiTrieContainer {
     reallocateBuf(newSize) {
         newSize = roundToPageSize(newSize);
         if ( newSize === this.buf8.length ) { return; }
-        if ( this.wasmMemory === null ) {
-            const newBuf = new Uint8Array(newSize);
-            newBuf.set(
-                newBuf.length < this.buf8.length
-                    ? this.buf8.subarray(0, newBuf.length)
-                    : this.buf8
-            );
-            this.buf8 = newBuf;
-        } else {
-            const growBy =
-                ((newSize + 0xFFFF) >>> 16) - (this.buf8.length >>> 16);
-            if ( growBy <= 0 ) { return; }
-            this.wasmMemory.grow(growBy);
-            this.buf8 = new Uint8Array(this.wasmMemory.buffer);
-        }
+        const newBuf = new Uint8Array(newSize);
+        newBuf.set(
+            newBuf.length < this.buf8.length
+                ? this.buf8.subarray(0, newBuf.length)
+                : this.buf8
+        );
+        this.buf8 = newBuf;
         this.buf32 = new Uint32Array(this.buf8.buffer);
         this.haystack = this.buf8.subarray(
             HAYSTACK_START,
-            HAYSTACK_START + HAYSTACK_SIZE
+            HAYSTACK_START + HAYSTACK_U8_SIZE
         );
     }
+
+    static HAYSTACK_SIZE = HAYSTACK_U8_SIZE;
 }
 
 /******************************************************************************/
-
-// Code below is to attempt to load a WASM module which implements:
-//
-// - BidiTrieContainer.startsWith()
-//
-// The WASM module is entirely optional, the JS implementations will be
-// used should the WASM module be unavailable for whatever reason.
-
-const getWasmModule = (( ) => {
-    let wasmModulePromise;
-
-    return async function(wasmModuleFetcher, path) {
-        if ( wasmModulePromise instanceof Promise ) {
-            return wasmModulePromise;
-        }
-
-        if ( typeof WebAssembly !== 'object' ) { return; }
-
-        // Soft-dependency on vAPI so that the code here can be used outside of
-        // uBO (i.e. tests, benchmarks)
-        if ( typeof vAPI === 'object' && vAPI.canWASM !== true ) { return; }
-
-        // The wasm module will work only if CPU is natively little-endian,
-        // as we use native uint32 array in our js code.
-        const uint32s = new Uint32Array(1);
-        const uint8s = new Uint8Array(uint32s.buffer);
-        uint32s[0] = 1;
-        if ( uint8s[0] !== 1 ) { return; }
-
-        wasmModulePromise = wasmModuleFetcher(`${path}biditrie`).catch(reason => {
-            console.info(reason);
-        });
-
-        return wasmModulePromise;
-    };
-})();
-
-/******************************************************************************/
-
-export default BidiTrieContainer;
